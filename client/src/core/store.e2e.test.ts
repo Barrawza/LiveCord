@@ -158,6 +158,15 @@ describe("Store against a real server", () => {
     // --- typing indicator
     a.notifyTyping(general.id);
     await waitFor(() => b.getState().typing[general.id]?.[aliceId], "bob sees alice typing");
+    // typing in another channel right away is not swallowed by the throttle of the first one
+    a.notifyTyping(dm.id);
+    await waitFor(() => b.getState().typing[dm.id]?.[aliceId], "bob sees alice typing in the DM");
+    // sending clears the indicator, and the very next keystroke announces typing again
+    await a.sendMessage(general.id, "after typing");
+    await waitFor(() => b.getState().messages[general.id]?.some((m) => m.content === "after typing"), "bob gets 'after typing'");
+    expect(b.getState().typing[general.id]?.[aliceId]).toBeUndefined();
+    a.notifyTyping(general.id);
+    await waitFor(() => b.getState().typing[general.id]?.[aliceId], "bob sees alice typing again right after sending");
 
     // --- DM delivered both ways (alice learns of the DM through dm_create)
     await waitFor(() => aState().dms.some((d) => d.id === dm.id), "alice receives dm_create");

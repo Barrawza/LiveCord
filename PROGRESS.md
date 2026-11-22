@@ -2,7 +2,7 @@
 Updated: 2026-11-22
 
 ## Status
-Phase 5 (client). Server complete and tested (8 tests). Client core (api, state, socket, voice, store) done and tested (18 tests incl. e2e vs real server). React/Fluent UI not written yet.
+Phase 6 (verify/package). Server done (8 tests). Client done: core + React/Fluent UI (24 vitest tests, 20-step two-user browser test incl. real WebRTC audio). Remaining: Tauri shell validation, README, delivery. NSIS installer must be built on Windows.
 
 ## Done
 - [x] Spec (`docs/SPEC.md`)
@@ -33,6 +33,8 @@ Phase 5 (client). Server complete and tested (8 tests). Client core (api, state,
 | Server tests | `cargo test` | 8 passed, 0 failed |
 | Client tests | `npx vitest run` (unit + e2e against real server binary) | 18 passed, 0 failed |
 | Client typecheck | `npx tsc --noEmit` | pass |
+| Client build | `npm run build` | pass |
+| Browser UI test | `node e2e/ui-smoke.mjs` (Chromium, 2 users, real server) | 20/20 steps, repeated runs |
 | Server binary | curl health/register/me/guild against built binary | pass |
 
 ## Decisions / assumptions
@@ -43,5 +45,10 @@ Phase 5 (client). Server complete and tested (8 tests). Client core (api, state,
 ## Bugs found and fixed
 - Presence was only announced on socket connect, so users who connected before sharing a guild/DM never saw each other online. Server now calls `introduce_presence` on guild join and DM/group creation (regression test added).
 
+- Typing indicator was throttled globally: typing right after sending, or in another channel, sent nothing. Now per channel and reset after send (regression checks in store.e2e.test.ts).
+- Channel title was not a heading (a11y): now `<h1>`.
+- Composer cleared only after the request finished (message visible while draft remained): now clears immediately, restores on failure.
+- Window would be see-through on Windows 10 (no Mica): page is only transparent when Windows 11 is detected.
+
 ## Next step
-Write the React UI in `client/src` (main.tsx, App, Login, Shell, ChatView, Dialogs, VoicePanel), then `npm run build`.
+Validate Tauri shell config as far as possible on Linux, write README (run server, build installer on Windows), zip and deliver.

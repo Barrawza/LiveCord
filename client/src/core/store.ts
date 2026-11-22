@@ -33,7 +33,7 @@ export class Store {
   private api: Api | null = null;
   private socket: ChatSocket | null = null;
   private voice: VoiceLike | null = null;
-  private lastTypingSent = 0;
+  private lastTyping: { channelId: number; at: number } | null = null;
   private wasOpen = false;
 
   constructor(private readonly deps: StoreDeps = {}) {}
@@ -235,14 +235,18 @@ export class Store {
     const api = this.requireApi();
     const attachment = file ? await api.upload(file) : undefined;
     const message = await api.sendMessage(channelId, content, attachment?.id);
+    // The server clears the typing indicator when a message arrives, so the next keystroke must re-announce it.
+    this.lastTyping = null;
     this.dispatch({ type: "message_local", message });
     return message;
   }
 
+  /** Throttled per channel: one event every 3s while typing in the same channel. */
   notifyTyping(channelId: number): void {
     const t = this.now();
-    if (t - this.lastTypingSent < 3000) return;
-    if (this.socket?.send({ t: "typing", channel_id: channelId })) this.lastTypingSent = t;
+    const last = this.lastTyping;
+    if (last && last.channelId === channelId && t - last.at < 3000) return;
+    if (this.socket?.send({ t: "typing", channel_id: channelId })) this.lastTyping = { channelId, at: t };
   }
 
   setNotice(message: string | null): void {

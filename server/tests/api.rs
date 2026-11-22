@@ -1,0 +1,902 @@
+use std::time::Duration;
+
+use discord_lite_server::{AppState, router};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+struct Srv {
+    base: String,
+    http: Client,
+    _dir: tempfile::TempDir,
+}
+
+async fn spawn() -> Srv {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(None, dir.path().join("uploads")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+    Srv {
+        base: format!("127.0.0.1:{}", addr.port()),
+        http: Client::new(),
+        _dir: dir,
+    }
+}
+
+struct U {
+    id: i64,
+    token: String,
+}
+
+impl Srv {
+    async fn call(
+        &self,
+        m: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut rb = self
+            .http
+            .request(m, format!("http://{}{}", self.base, path));
+        if let Some(t) = token {
+            rb = rb.bearer_auth(t);
+        }
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        let resp = rb.send().await.unwrap();
+        let status = resp.status();
+        let v = resp.json::<Value>().await.unwrap_or(Value::Null);
+        (status, v)
+    }
+    async fn register(&self, name: &str) -> U {
+        let (s, v) = self
+            .call(
+                Method::POST,
+                "/api/register",
+                None,
+                Some(json!({"username": name, "password": "password123"})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "register {name}: {v}");
+        U {
+            id: v["user"]["id"].as_i64().unwrap(),
+            token: v["token"].as_str().unwrap().to_string(),
+        }
+    }
+    async fn ws(&self, u: &U) -> Ws {
+        let (ws, _) = connect_async(format!("ws://{}/ws?token={}", self.base, u.token))
+            .await
+            .unwrap();
+        Ws(ws)
+    }
+    async fn guild(&self, owner: &U, name: &str) -> Value {
+        let (s, v) = self
+            .call(
+                Method::POST,
+                "/api/guilds",
+                Some(&owner.token),
+                Some(json!({"name": name})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    }
+    async fn join(&self, owner: &U, guild_id: i64, joiner: &U) {
+        let (s, v) = self
+            .call(
+                Method::POST,
+                &format!("/api/guilds/{guild_id}/invite"),
+                Some(&owner.token),
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = self
+            .call(
+                Method::POST,
+                "/api/guilds/join",
+                Some(&joiner.token),
+                Some(json!({"code": v["code"]})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+}
+
+struct Ws(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+);
+
+impl Ws {
+    /// Wait (max 5s) for an event whose "t" equals `kind` and which satisfies `pred`.
+    async fn wait<F: Fn(&Value) -> bool>(&mut self, kind: &str, pred: F) -> Value {
+        let fut = async {
+            loop {
+                match self.0.next().await {
+                    Some(Ok(Message::Text(t))) => {
+                        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                        if v["t"] == kind && pred(&v) {
+                            return v;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    other => panic!("socket ended while waiting for {kind}: {other:?}"),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for event {kind}"))
+    }
+    /// Assert that no event of `kind` arrives within 400 ms.
+    async fn expect_none(&mut self, kind: &str) {
+        let fut = async {
+            loop {
+                if let Some(Ok(Message::Text(t))) = self.0.next().await {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["t"] == kind {
+                        return v;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        if let Ok(v) = tokio::time::timeout(Duration::from_millis(400), fut).await {
+            panic!("unexpected {kind} event: {v}");
+        }
+    }
+    async fn send(&mut self, v: Value) {
+        self.0.send(Message::text(v.to_string())).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn auth_flow_and_validation() {
+    let s = spawn().await;
+    let alice = s.register("alice").await;
+
+    // duplicate (case-insensitive)
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/register",
+            None,
+            Some(json!({"username": "ALICE", "password": "password123"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    // weak password / bad username
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/register",
+            None,
+            Some(json!({"username": "bob", "password": "short"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/register",
+            None,
+            Some(json!({"username": "a b", "password": "password123"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // login ok / wrong password / unknown user
+    let (st, v) = s
+        .call(
+            Method::POST,
+            "/api/login",
+            None,
+            Some(json!({"username": "alice", "password": "password123"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok2 = v["token"].as_str().unwrap().to_string();
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/login",
+            None,
+            Some(json!({"username": "alice", "password": "wrongpass1"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/login",
+            None,
+            Some(json!({"username": "nobody", "password": "password123"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // me with valid / invalid / missing token
+    let (st, v) = s
+        .call(Method::GET, "/api/me", Some(&alice.token), None)
+        .await;
+    assert_eq!(
+        (st, v["username"].as_str()),
+        (StatusCode::OK, Some("alice"))
+    );
+    let (st, _) = s.call(Method::GET, "/api/me", Some("bogus"), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = s.call(Method::GET, "/api/me", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // logout invalidates only that session
+    let (st, _) = s.call(Method::POST, "/api/logout", Some(&tok2), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = s.call(Method::GET, "/api/me", Some(&tok2), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = s
+        .call(Method::GET, "/api/me", Some(&alice.token), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // user search
+    let (st, v) = s
+        .call(
+            Method::GET,
+            "/api/users/search?q=ali",
+            Some(&alice.token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn guilds_channels_invites_and_permissions() {
+    let s = spawn().await;
+    let (alice, bob, carol) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    let kinds: Vec<&str> = g["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["text", "voice"]);
+
+    // outsiders cannot view the guild or make invites
+    let (st, _) = s
+        .call(
+            Method::GET,
+            &format!("/api/guilds/{gid}"),
+            Some(&bob.token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &format!("/api/guilds/{gid}/invite"),
+            Some(&bob.token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = s
+        .call(Method::GET, "/api/guilds/9999", Some(&bob.token), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // bad / unknown invite
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/guilds/join",
+            Some(&bob.token),
+            Some(json!({"code": "nope"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    s.join(&alice, gid, &bob).await;
+    let (st, v) = s
+        .call(
+            Method::GET,
+            &format!("/api/guilds/{gid}"),
+            Some(&bob.token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["members"].as_array().unwrap().len(), 2);
+    let (_, list) = s
+        .call(Method::GET, "/api/guilds", Some(&bob.token), None)
+        .await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (_, list) = s
+        .call(Method::GET, "/api/guilds", Some(&carol.token), None)
+        .await;
+    assert_eq!(list.as_array().unwrap().len(), 0);
+
+    // only the owner can create channels; validation applies
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&bob.token),
+            Some(json!({"name": "x"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = s
+        .call(
+            Method::POST,
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&alice.token),
+            Some(json!({"name": "random", "kind": "text"})),
+        )
+        .await;
+    assert_eq!((st, v["name"].as_str()), (StatusCode::OK, Some("random")));
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&alice.token),
+            Some(json!({"name": "  "})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&alice.token),
+            Some(json!({"name": "dm", "kind": "dm"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn messages_history_and_access_control() {
+    let s = spawn().await;
+    let (alice, bob, carol) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    let text = g["channels"][0]["id"].as_i64().unwrap();
+    let voice = g["channels"][1]["id"].as_i64().unwrap();
+    s.join(&alice, gid, &bob).await;
+    let path = format!("/api/channels/{text}/messages");
+
+    for i in 1..=5 {
+        let (st, v) = s
+            .call(
+                Method::POST,
+                &path,
+                Some(&alice.token),
+                Some(json!({"content": format!("msg {i}")})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["author"]["username"], "alice");
+    }
+    // history is ascending and paginates
+    let (_, all) = s.call(Method::GET, &path, Some(&bob.token), None).await;
+    let contents: Vec<&str> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(contents, vec!["msg 1", "msg 2", "msg 3", "msg 4", "msg 5"]);
+    let last_id = all[4]["id"].as_i64().unwrap();
+    let (_, page) = s
+        .call(
+            Method::GET,
+            &format!("{path}?before={last_id}&limit=2"),
+            Some(&bob.token),
+            None,
+        )
+        .await;
+    let contents: Vec<&str> = page
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(contents, vec!["msg 3", "msg 4"]);
+
+    // non-member cannot read or write; unknown channel; unauthenticated
+    let (st, _) = s.call(Method::GET, &path, Some(&carol.token), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &path,
+            Some(&carol.token),
+            Some(json!({"content": "hi"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/channels/9999/messages",
+            Some(&alice.token),
+            Some(json!({"content": "hi"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = s.call(Method::GET, &path, None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // validation: empty, whitespace, too long, voice channel
+    for body in [
+        json!({"content": ""}),
+        json!({"content": "   "}),
+        json!({"content": "x".repeat(4001)}),
+    ] {
+        let (st, _) = s
+            .call(Method::POST, &path, Some(&alice.token), Some(body))
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &format!("/api/channels/{voice}/messages"),
+            Some(&alice.token),
+            Some(json!({"content": "hi"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // exactly 4000 chars is fine; content is stored as plain data (no HTML interpretation server-side)
+    let (st, v) = s
+        .call(
+            Method::POST,
+            &path,
+            Some(&alice.token),
+            Some(json!({"content": format!("<b>{}</b>", "y".repeat(3993))})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(v["content"].as_str().unwrap().starts_with("<b>"));
+}
+
+#[tokio::test]
+async fn direct_messages_and_groups_are_private() {
+    let s = spawn().await;
+    let (alice, bob, carol, dave) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+        s.register("dave").await,
+    );
+    let (st, dm) = s
+        .call(
+            Method::POST,
+            "/api/dms",
+            Some(&alice.token),
+            Some(json!({"user_ids": [bob.id]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{dm}");
+    assert_eq!(dm["kind"], "dm");
+    let dm_id = dm["id"].as_i64().unwrap();
+    // idempotent from either side
+    let (_, again) = s
+        .call(
+            Method::POST,
+            "/api/dms",
+            Some(&bob.token),
+            Some(json!({"user_ids": [alice.id]})),
+        )
+        .await;
+    assert_eq!(again["id"].as_i64().unwrap(), dm_id);
+
+    let path = format!("/api/channels/{dm_id}/messages");
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &path,
+            Some(&alice.token),
+            Some(json!({"content": "secret"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, h) = s.call(Method::GET, &path, Some(&bob.token), None).await;
+    assert_eq!(h.as_array().unwrap().len(), 1);
+    let (st, _) = s.call(Method::GET, &path, Some(&carol.token), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // group
+    let (st, grp) = s
+        .call(
+            Method::POST,
+            "/api/dms",
+            Some(&alice.token),
+            Some(json!({"user_ids": [bob.id, carol.id], "name": "Trio"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{grp}");
+    assert_eq!(
+        (grp["kind"].as_str(), grp["name"].as_str()),
+        (Some("group"), Some("Trio"))
+    );
+    assert_eq!(grp["members"].as_array().unwrap().len(), 3);
+    let gpath = format!("/api/channels/{}/messages", grp["id"]);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &gpath,
+            Some(&carol.token),
+            Some(json!({"content": "hello group"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = s.call(Method::GET, &gpath, Some(&dave.token), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // listing, self-only and unknown users rejected
+    let (_, list) = s
+        .call(Method::GET, "/api/dms", Some(&bob.token), None)
+        .await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let (_, list) = s
+        .call(Method::GET, "/api/dms", Some(&dave.token), None)
+        .await;
+    assert_eq!(list.as_array().unwrap().len(), 0);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/dms",
+            Some(&alice.token),
+            Some(json!({"user_ids": [alice.id]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/dms",
+            Some(&alice.token),
+            Some(json!({"user_ids": [99999]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn file_upload_attach_download_and_access() {
+    let s = spawn().await;
+    let (alice, bob, carol) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    let text = g["channels"][0]["id"].as_i64().unwrap();
+    s.join(&alice, gid, &bob).await;
+
+    let upload = |token: String, name: &'static str, mime: &'static str, data: Vec<u8>| {
+        let url = format!("http://{}/api/upload", s.base);
+        let http = s.http.clone();
+        async move {
+            let part = reqwest::multipart::Part::bytes(data)
+                .file_name(name)
+                .mime_str(mime)
+                .unwrap();
+            let form = reqwest::multipart::Form::new().part("file", part);
+            let r = http
+                .post(url)
+                .bearer_auth(token)
+                .multipart(form)
+                .send()
+                .await
+                .unwrap();
+            (r.status(), r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+
+    // image upload, attach, others in the channel can download inline
+    let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let (st, att) = upload(alice.token.clone(), "pic.png", "image/png", png.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{att}");
+    let aid = att["id"].as_i64().unwrap();
+    let (st, msg) = s
+        .call(
+            Method::POST,
+            &format!("/api/channels/{text}/messages"),
+            Some(&alice.token),
+            Some(json!({"content": "look", "attachment_id": aid})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg}");
+    assert_eq!(msg["attachment"]["filename"], "pic.png");
+
+    let get = |tok: &str| {
+        s.http
+            .get(format!("http://{}/api/files/{aid}", s.base))
+            .bearer_auth(tok.to_string())
+            .send()
+    };
+    let r = get(&bob.token).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert!(
+        r.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("inline")
+    );
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(r.bytes().await.unwrap().to_vec(), png);
+    // query-token auth works (used by <img src>)
+    let r = s
+        .http
+        .get(format!(
+            "http://{}/api/files/{aid}?token={}",
+            s.base, bob.token
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    // outsiders and anonymous users cannot download
+    assert_eq!(
+        get(&carol.token).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let r = s
+        .http
+        .get(format!("http://{}/api/files/{aid}", s.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // an attachment cannot be reused, nor attached by someone else
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &format!("/api/channels/{text}/messages"),
+            Some(&alice.token),
+            Some(json!({"attachment_id": aid})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (_, att2) = upload(alice.token.clone(), "x.png", "image/png", vec![1, 2, 3]).await;
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &format!("/api/channels/{text}/messages"),
+            Some(&bob.token),
+            Some(json!({"attachment_id": att2["id"]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // dangerous types are forced to download, never rendered
+    let (st, att3) = upload(
+        alice.token.clone(),
+        "../../evil.html",
+        "text/html",
+        b"<script>alert(1)</script>".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(att3["mime"], "application/octet-stream");
+    assert_eq!(att3["filename"], "evil.html");
+    let a3 = att3["id"].as_i64().unwrap();
+    let r = s
+        .http
+        .get(format!("http://{}/api/files/{a3}", s.base))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["content-type"], "application/octet-stream");
+    assert!(
+        r.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+
+    // empty, oversized and unauthenticated uploads are rejected
+    let (st, _) = upload(
+        alice.token.clone(),
+        "e.bin",
+        "application/octet-stream",
+        vec![],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = upload(
+        alice.token.clone(),
+        "big.bin",
+        "application/octet-stream",
+        vec![0u8; 25 * 1024 * 1024 + 1],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = upload("bogus".into(), "a.png", "image/png", vec![1]).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn websocket_realtime_presence_and_typing() {
+    let s = spawn().await;
+    let (alice, bob, carol) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    let text = g["channels"][0]["id"].as_i64().unwrap();
+    s.join(&alice, gid, &bob).await;
+
+    // bad token is refused
+    assert!(
+        connect_async(format!("ws://{}/ws?token=bogus", s.base))
+            .await
+            .is_err()
+    );
+    assert!(connect_async(format!("ws://{}/ws", s.base)).await.is_err());
+
+    let mut wa = s.ws(&alice).await;
+    let ready = wa.wait("ready", |_| true).await;
+    assert_eq!(ready["user"]["username"], "alice");
+    assert_eq!(ready["online"], json!([]));
+
+    // bob connects: alice sees presence online, bob's ready lists alice online
+    let mut wb = s.ws(&bob).await;
+    let ready_b = wb.wait("ready", |_| true).await;
+    assert_eq!(ready_b["online"], json!([alice.id]));
+    wa.wait("presence", |v| {
+        v["user_id"] == bob.id && v["online"] == true
+    })
+    .await;
+
+    // carol shares nothing with them: she receives nothing about messages or presence
+    let mut wc = s.ws(&carol).await;
+    wc.wait("ready", |_| true).await;
+
+    // real-time message delivery to members only
+    let (st, _) = s
+        .call(
+            Method::POST,
+            &format!("/api/channels/{text}/messages"),
+            Some(&alice.token),
+            Some(json!({"content": "hello bob"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let ev = wb.wait("message_create", |_| true).await;
+    assert_eq!(ev["message"]["content"], "hello bob");
+    wa.wait("message_create", |_| true).await; // author's other clients also get it
+    wc.expect_none("message_create").await;
+
+    // typing indicator goes to others in the channel, not to the sender or outsiders
+    wa.send(json!({"t": "typing", "channel_id": text})).await;
+    let ev = wb.wait("typing", |_| true).await;
+    assert_eq!(
+        (ev["user_id"].as_i64(), ev["channel_id"].as_i64()),
+        (Some(alice.id), Some(text))
+    );
+    wc.expect_none("typing").await;
+    wc.send(json!({"t": "typing", "channel_id": text})).await; // carol is not a member: ignored
+    wb.expect_none("typing").await;
+
+    // new DM is pushed to both participants
+    let (_, dm) = s
+        .call(
+            Method::POST,
+            "/api/dms",
+            Some(&alice.token),
+            Some(json!({"user_ids": [carol.id]})),
+        )
+        .await;
+    wc.wait("dm_create", |v| v["channel"]["id"] == dm["id"])
+        .await;
+
+    // going offline broadcasts presence
+    drop(wb);
+    wa.wait("presence", |v| {
+        v["user_id"] == bob.id && v["online"] == false
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn websocket_voice_state_and_signalling() {
+    let s = spawn().await;
+    let (alice, bob, carol) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    let text = g["channels"][0]["id"].as_i64().unwrap();
+    let voice = g["channels"][1]["id"].as_i64().unwrap();
+    s.join(&alice, gid, &bob).await;
+
+    let mut wa = s.ws(&alice).await;
+    let mut wb = s.ws(&bob).await;
+    let mut wc = s.ws(&carol).await;
+    for w in [&mut wa, &mut wb, &mut wc] {
+        w.wait("ready", |_| true).await;
+    }
+
+    // joining a text channel as voice is ignored
+    wa.send(json!({"t": "voice_join", "channel_id": text}))
+        .await;
+    wa.expect_none("voice_state").await;
+    // outsiders cannot join
+    wc.send(json!({"t": "voice_join", "channel_id": voice}))
+        .await;
+    wc.expect_none("voice_state").await;
+
+    wa.send(json!({"t": "voice_join", "channel_id": voice}))
+        .await;
+    let v = wb.wait("voice_state", |_| true).await;
+    assert_eq!(v["users"], json!([alice.id]));
+    wb.send(json!({"t": "voice_join", "channel_id": voice}))
+        .await;
+    let v = wa
+        .wait("voice_state", |v| v["users"].as_array().unwrap().len() == 2)
+        .await;
+    assert_eq!(v["users"], json!([alice.id, bob.id]));
+
+    // signalling is relayed between participants (offer/answer/candidate payloads are opaque)
+    let offer = json!({"type": "offer", "sdp": "v=0..."});
+    wa.send(json!({"t": "voice_signal", "to": bob.id, "data": offer}))
+        .await;
+    let sig = wb.wait("voice_signal", |_| true).await;
+    assert_eq!(
+        (sig["from"].as_i64(), &sig["data"]),
+        (Some(alice.id), &offer)
+    );
+    // ...but never to someone outside the call, even a guild member who is not in voice
+    wc.send(json!({"t": "voice_signal", "to": alice.id, "data": offer}))
+        .await;
+    wa.expect_none("voice_signal").await;
+
+    // a late joiner's state shows up in `ready` for new connections
+    let mut wb2 = s.ws(&bob).await;
+    let ready = wb2.wait("ready", |_| true).await;
+    assert_eq!(ready["voice"][voice.to_string()], json!([alice.id, bob.id]));
+
+    // leaving updates everyone; disconnecting also removes the user from the call
+    wa.send(json!({"t": "voice_leave"})).await;
+    let v = wb
+        .wait("voice_state", |v| v["users"].as_array().unwrap().len() == 1)
+        .await;
+    assert_eq!(v["users"], json!([bob.id]));
+    drop(wb);
+    drop(wb2);
+    let v = wa
+        .wait("voice_state", |v| v["users"].as_array().unwrap().is_empty())
+        .await;
+    assert_eq!(v["channel_id"].as_i64(), Some(voice));
+}

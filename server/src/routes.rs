@@ -1,0 +1,639 @@
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, PasswordVerifier},
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, State},
+    http::{HeaderValue, header, request::Parts},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tower_http::cors::CorsLayer;
+use uuid::Uuid;
+
+use crate::{
+    db,
+    error::{AppError, Res},
+    state::AppState,
+    ws,
+};
+
+pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+const SAFE_INLINE_MIME: [&str; 5] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+];
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/register", post(register))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/me", get(me))
+        .route("/api/users/search", get(search_users))
+        .route("/api/guilds", get(list_guilds).post(create_guild))
+        .route("/api/guilds/join", post(join_guild))
+        .route("/api/guilds/{id}", get(guild_detail))
+        .route("/api/guilds/{id}/channels", post(create_channel))
+        .route("/api/guilds/{id}/invite", post(create_invite))
+        .route("/api/dms", get(list_dms).post(create_dm))
+        .route(
+            "/api/channels/{id}/messages",
+            get(list_messages).post(post_message),
+        )
+        .route(
+            "/api/upload",
+            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 64 * 1024)),
+        )
+        .route("/api/files/{id}", get(download))
+        .route("/ws", get(ws::ws_handler))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+// ---------- auth extractor ----------
+
+pub struct AuthUser {
+    pub id: i64,
+    pub token: String,
+}
+
+pub fn token_from_parts(parts: &Parts) -> Option<String> {
+    if let Some(h) = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(t) = h.strip_prefix("Bearer ")
+    {
+        return Some(t.trim().to_string());
+    }
+    parts.uri.query().and_then(|q| {
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix("token=").map(|t| t.to_string()))
+    })
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = token_from_parts(parts).ok_or(AppError::Unauthorized)?;
+        let t = token.clone();
+        let id = state
+            .with_db(move |c| db::user_for_token(c, &t))
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        Ok(AuthUser { id, token })
+    }
+}
+
+// ---------- validation ----------
+
+fn valid_username(u: &str) -> bool {
+    (3..=32).contains(&u.chars().count())
+        && u.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn clean_name(raw: &str, what: &str) -> Res<String> {
+    let n = raw.trim();
+    if n.is_empty() || n.chars().count() > 100 || n.chars().any(|c| c.is_control()) {
+        return Err(AppError::BadRequest(format!("invalid {what} name")));
+    }
+    Ok(n.to_string())
+}
+
+fn new_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+async fn hash_password(pw: String) -> Res<String> {
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(pw.as_bytes())
+            .map(|h| h.to_string())
+            .map_err(|_| AppError::Internal("hashing failed".into()))
+    })
+    .await
+    .map_err(|_| AppError::Internal("task failed".into()))?
+}
+
+async fn verify_password(pw: String, hash: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .verify_password(pw.as_bytes(), hash.as_str())
+            .is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+// ---------- handlers: auth ----------
+
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    username: String,
+    password: String,
+}
+
+async fn register(State(st): State<AppState>, Json(body): Json<Credentials>) -> Res<Json<Value>> {
+    let username = body.username.trim().to_string();
+    if !valid_username(&username) {
+        return Err(AppError::BadRequest(
+            "username must be 3-32 characters: letters, digits, _ or -".into(),
+        ));
+    }
+    if body.password.chars().count() < 8 || body.password.len() > 256 {
+        return Err(AppError::BadRequest(
+            "password must be 8-256 characters".into(),
+        ));
+    }
+    let hash = hash_password(body.password).await?;
+    let token = new_token();
+    let t = token.clone();
+    let user = st
+        .with_db(move |c| {
+            let id = db::create_user(c, &username, &hash)?;
+            db::create_session(c, &t, id)?;
+            db::user_json(c, id)
+        })
+        .await?;
+    Ok(Json(json!({ "token": token, "user": user })))
+}
+
+async fn login(State(st): State<AppState>, Json(body): Json<Credentials>) -> Res<Json<Value>> {
+    let username = body.username.trim().to_string();
+    let found = st.with_db(move |c| db::user_by_name(c, &username)).await?;
+    let (uid, hash) = found.ok_or(AppError::Unauthorized)?;
+    if !verify_password(body.password, hash).await {
+        return Err(AppError::Unauthorized);
+    }
+    let token = new_token();
+    let t = token.clone();
+    let user = st
+        .with_db(move |c| {
+            db::create_session(c, &t, uid)?;
+            db::user_json(c, uid)
+        })
+        .await?;
+    Ok(Json(json!({ "token": token, "user": user })))
+}
+
+async fn logout(State(st): State<AppState>, auth: AuthUser) -> Res<Json<Value>> {
+    let t = auth.token.clone();
+    st.with_db(move |c| db::delete_session(c, &t)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn me(State(st): State<AppState>, auth: AuthUser) -> Res<Json<Value>> {
+    let id = auth.id;
+    Ok(Json(st.with_db(move |c| db::user_json(c, id)).await?))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+async fn search_users(
+    State(st): State<AppState>,
+    _auth: AuthUser,
+    Query(q): Query<SearchQuery>,
+) -> Res<Json<Value>> {
+    let term = q.q.trim().to_string();
+    if term.is_empty() {
+        return Ok(Json(json!([])));
+    }
+    let users = st.with_db(move |c| db::search_users(c, &term, 20)).await?;
+    Ok(Json(Value::Array(users)))
+}
+
+// ---------- handlers: guilds & channels ----------
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+async fn list_guilds(State(st): State<AppState>, auth: AuthUser) -> Res<Json<Value>> {
+    let id = auth.id;
+    Ok(Json(Value::Array(
+        st.with_db(move |c| db::list_guilds(c, id)).await?,
+    )))
+}
+
+async fn create_guild(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<NameBody>,
+) -> Res<Json<Value>> {
+    let name = clean_name(&body.name, "server")?;
+    let uid = auth.id;
+    let detail = st
+        .with_db(move |c| {
+            let gid = db::create_guild(c, uid, &name)?;
+            db::guild_detail(c, gid)
+        })
+        .await?;
+    Ok(Json(detail))
+}
+
+async fn guild_detail(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path(gid): Path<i64>,
+) -> Res<Json<Value>> {
+    let uid = auth.id;
+    let v = st
+        .with_db(move |c| {
+            if db::guild_owner(c, gid)?.is_none() {
+                return Err(AppError::NotFound);
+            }
+            if !db::is_guild_member(c, gid, uid)? {
+                return Err(AppError::Forbidden);
+            }
+            db::guild_detail(c, gid)
+        })
+        .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct NewChannel {
+    name: String,
+    #[serde(default = "default_kind")]
+    kind: String,
+}
+
+fn default_kind() -> String {
+    "text".into()
+}
+
+async fn create_channel(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path(gid): Path<i64>,
+    Json(body): Json<NewChannel>,
+) -> Res<Json<Value>> {
+    let name = clean_name(&body.name, "channel")?;
+    if body.kind != "text" && body.kind != "voice" {
+        return Err(AppError::BadRequest("kind must be text or voice".into()));
+    }
+    let uid = auth.id;
+    let kind = body.kind;
+    let (channel, members) = st
+        .with_db(move |c| {
+            let owner = db::guild_owner(c, gid)?.ok_or(AppError::NotFound)?;
+            if owner != uid {
+                return Err(AppError::Forbidden);
+            }
+            let cid = db::create_channel(c, gid, &name, &kind)?;
+            Ok((db::channel_json(c, cid)?, db::guild_member_ids(c, gid)?))
+        })
+        .await?;
+    st.send_to(
+        &members,
+        &json!({ "t": "channel_create", "channel": channel }),
+    );
+    Ok(Json(channel))
+}
+
+async fn create_invite(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path(gid): Path<i64>,
+) -> Res<Json<Value>> {
+    let uid = auth.id;
+    let code = Uuid::new_v4().simple().to_string()[..10].to_string();
+    let c2 = code.clone();
+    st.with_db(move |c| {
+        if db::guild_owner(c, gid)?.is_none() {
+            return Err(AppError::NotFound);
+        }
+        if !db::is_guild_member(c, gid, uid)? {
+            return Err(AppError::Forbidden);
+        }
+        db::create_invite(c, gid, &c2)
+    })
+    .await?;
+    Ok(Json(json!({ "code": code })))
+}
+
+#[derive(Deserialize)]
+struct JoinBody {
+    code: String,
+}
+
+async fn join_guild(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<JoinBody>,
+) -> Res<Json<Value>> {
+    let uid = auth.id;
+    let code = body.code.trim().to_string();
+    let (detail, members, user) = st
+        .with_db(move |c| {
+            let gid = db::join_guild(c, &code, uid)?;
+            Ok((
+                db::guild_detail(c, gid)?,
+                db::guild_member_ids(c, gid)?,
+                db::user_json(c, uid)?,
+            ))
+        })
+        .await?;
+    let gid = detail["id"].clone();
+    st.send_to(
+        &members,
+        &json!({ "t": "guild_member_join", "guild_id": gid, "user": user }),
+    );
+    Ok(Json(detail))
+}
+
+// ---------- handlers: DMs & groups ----------
+
+#[derive(Deserialize)]
+struct NewDm {
+    user_ids: Vec<i64>,
+    name: Option<String>,
+}
+
+async fn list_dms(State(st): State<AppState>, auth: AuthUser) -> Res<Json<Value>> {
+    let uid = auth.id;
+    Ok(Json(Value::Array(
+        st.with_db(move |c| db::list_private_channels(c, uid))
+            .await?,
+    )))
+}
+
+async fn create_dm(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<NewDm>,
+) -> Res<Json<Value>> {
+    let uid = auth.id;
+    let mut others: Vec<i64> = body.user_ids.into_iter().filter(|u| *u != uid).collect();
+    others.sort_unstable();
+    others.dedup();
+    if others.is_empty() {
+        return Err(AppError::BadRequest("pick at least one other user".into()));
+    }
+    if others.len() > 19 {
+        return Err(AppError::BadRequest(
+            "groups are limited to 20 members".into(),
+        ));
+    }
+    let group_name = match body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        Some(n) => Some(clean_name(n, "group")?),
+        None => None,
+    };
+    let (channel, created, members) = st
+        .with_db(move |c| {
+            for o in &others {
+                if !db::user_exists(c, *o)? {
+                    return Err(AppError::BadRequest("unknown user".into()));
+                }
+            }
+            if others.len() == 1 {
+                if let Some(existing) = db::find_dm(c, uid, others[0])? {
+                    return Ok((db::channel_json(c, existing)?, false, vec![uid, others[0]]));
+                }
+                let cid = db::create_private_channel(c, "dm", "", &[uid, others[0]])?;
+                return Ok((db::channel_json(c, cid)?, true, vec![uid, others[0]]));
+            }
+            let mut members = others.clone();
+            members.push(uid);
+            let name = match group_name {
+                Some(n) => n,
+                None => {
+                    let mut names = Vec::new();
+                    for m in &members {
+                        names.push(
+                            db::user_json(c, *m)?["username"]
+                                .as_str()
+                                .unwrap_or("?")
+                                .to_string(),
+                        );
+                    }
+                    names.join(", ")
+                }
+            };
+            let cid = db::create_private_channel(c, "group", &name, &members)?;
+            Ok((db::channel_json(c, cid)?, true, members))
+        })
+        .await?;
+    if created {
+        st.send_to(&members, &json!({ "t": "dm_create", "channel": channel }));
+    }
+    Ok(Json(channel))
+}
+
+// ---------- handlers: messages ----------
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    before: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn list_messages(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path(cid): Path<i64>,
+    Query(q): Query<HistoryQuery>,
+) -> Res<Json<Value>> {
+    let uid = auth.id;
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let before = q.before;
+    let msgs = st
+        .with_db(move |c| {
+            if !db::can_access(c, cid, uid)? {
+                return Err(AppError::Forbidden);
+            }
+            db::list_messages(c, cid, before, limit)
+        })
+        .await?;
+    Ok(Json(Value::Array(msgs)))
+}
+
+#[derive(Deserialize)]
+struct NewMessage {
+    #[serde(default)]
+    content: String,
+    attachment_id: Option<i64>,
+}
+
+async fn post_message(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path(cid): Path<i64>,
+    Json(body): Json<NewMessage>,
+) -> Res<Json<Value>> {
+    let content = body.content.trim().to_string();
+    if content.chars().count() > 4000 {
+        return Err(AppError::BadRequest(
+            "message too long (max 4000 characters)".into(),
+        ));
+    }
+    if content.is_empty() && body.attachment_id.is_none() {
+        return Err(AppError::BadRequest("message is empty".into()));
+    }
+    let uid = auth.id;
+    let attachment = body.attachment_id;
+    let (msg, members) = st
+        .with_db(move |c| {
+            let (_, kind) = db::channel_info(c, cid)?.ok_or(AppError::NotFound)?;
+            if !db::can_access(c, cid, uid)? {
+                return Err(AppError::Forbidden);
+            }
+            if kind == "voice" {
+                return Err(AppError::BadRequest(
+                    "cannot post messages in a voice channel".into(),
+                ));
+            }
+            let msg = db::insert_message(c, cid, uid, &content, attachment)?;
+            Ok((msg, db::channel_member_ids(c, cid)?))
+        })
+        .await?;
+    st.send_to(&members, &json!({ "t": "message_create", "message": msg }));
+    Ok(Json(msg))
+}
+
+// ---------- handlers: files ----------
+
+fn safe_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("file");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '<' | '>' | ':' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(100)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        "file".into()
+    } else {
+        cleaned
+    }
+}
+
+async fn upload(State(st): State<AppState>, auth: AuthUser, mut mp: Multipart) -> Res<Json<Value>> {
+    let field = loop {
+        match mp
+            .next_field()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("bad upload: {e}")))?
+        {
+            Some(f) if f.name() == Some("file") => break f,
+            Some(_) => continue,
+            None => return Err(AppError::BadRequest("missing 'file' field".into())),
+        }
+    };
+    let filename = safe_filename(field.file_name().unwrap_or("file"));
+    let declared = field
+        .content_type()
+        .unwrap_or("application/octet-stream")
+        .to_ascii_lowercase();
+    let mime = if SAFE_INLINE_MIME.contains(&declared.as_str()) {
+        declared
+    } else {
+        "application/octet-stream".to_string()
+    };
+    let data = field
+        .bytes()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("bad upload: {e}")))?;
+    if data.is_empty() {
+        return Err(AppError::BadRequest("empty file".into()));
+    }
+    if data.len() > MAX_UPLOAD_BYTES {
+        return Err(AppError::BadRequest("file too large (max 25 MB)".into()));
+    }
+    let stored = Uuid::new_v4().simple().to_string();
+    tokio::fs::write(st.upload_dir.join(&stored), &data).await?;
+    let uid = auth.id;
+    let size = data.len() as i64;
+    let (f2, m2, s2) = (filename.clone(), mime.clone(), stored.clone());
+    let id = st
+        .with_db(move |c| db::insert_attachment(c, uid, &f2, &m2, size, &s2))
+        .await?;
+    Ok(Json(
+        json!({ "id": id, "filename": filename, "mime": mime, "size": size }),
+    ))
+}
+
+async fn download(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path(aid): Path<i64>,
+) -> Res<Response> {
+    let uid = auth.id;
+    let row = st
+        .with_db(move |c| {
+            let row = db::attachment_row(c, aid)?.ok_or(AppError::NotFound)?;
+            if !db::can_download(c, aid, uid, row.uploader_id)? {
+                return Err(AppError::Forbidden);
+            }
+            Ok(row)
+        })
+        .await?;
+    let bytes = tokio::fs::read(st.upload_dir.join(&row.stored_name))
+        .await
+        .map_err(|_| AppError::NotFound)?;
+    let inline = SAFE_INLINE_MIME.contains(&row.mime.as_str());
+    let ascii_name: String = row
+        .filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let disposition = format!(
+        "{}; filename=\"{}\"",
+        if inline { "inline" } else { "attachment" },
+        ascii_name
+    );
+    let mut resp = bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&row.mime)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition).unwrap_or(HeaderValue::from_static("attachment")),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}

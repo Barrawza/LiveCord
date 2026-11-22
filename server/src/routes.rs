@@ -360,6 +360,7 @@ async fn join_guild(
         &members,
         &json!({ "t": "guild_member_join", "guild_id": gid, "user": user }),
     );
+    st.introduce_presence(uid, &members);
     Ok(Json(detail))
 }
 
@@ -442,6 +443,9 @@ async fn create_dm(
         .await?;
     if created {
         st.send_to(&members, &json!({ "t": "dm_create", "channel": channel }));
+        for m in &members {
+            st.introduce_presence(*m, &members);
+        }
     }
     Ok(Json(channel))
 }

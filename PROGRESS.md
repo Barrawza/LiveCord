@@ -2,7 +2,7 @@
 Updated: 2026-11-22
 
 ## Status
-Phase 5 (client). Server complete and tested. Client not started yet.
+Phase 5 (client). Server complete and tested (8 tests). Client core (api, state, socket, voice, store) done and tested (18 tests incl. e2e vs real server). React/Fluent UI not written yet.
 
 ## Done
 - [x] Spec (`docs/SPEC.md`)
@@ -30,7 +30,9 @@ Phase 5 (client). Server complete and tested. Client not started yet.
 |------|---------|--------|
 | Server format | `cargo fmt --check` | pass |
 | Server lint | `cargo clippy --all-targets -- -D warnings` | pass |
-| Server tests | `cargo test` | 7 passed, 0 failed |
+| Server tests | `cargo test` | 8 passed, 0 failed |
+| Client tests | `npx vitest run` (unit + e2e against real server binary) | 18 passed, 0 failed |
+| Client typecheck | `npx tsc --noEmit` | pass |
 | Server binary | curl health/register/me/guild against built binary | pass |
 
 ## Decisions / assumptions
@@ -38,6 +40,8 @@ Phase 5 (client). Server complete and tested. Client not started yet.
 - Voice: WebRTC mesh (max 8), signalling over the existing WebSocket, public STUN only.
 - Client talks to the server directly (configurable URL); Tauri used for the desktop shell.
 
+## Bugs found and fixed
+- Presence was only announced on socket connect, so users who connected before sharing a guild/DM never saw each other online. Server now calls `introduce_presence` on guild join and DM/group creation (regression test added).
+
 ## Next step
-Scaffold `client/` (Vite React TS + Fluent UI, then Tauri shell files by hand since the Tauri CLI
-cannot run a dev build here), then `npm run build` to typecheck.
+Write the React UI in `client/src` (main.tsx, App, Login, Shell, ChatView, Dialogs, VoicePanel), then `npm run build`.

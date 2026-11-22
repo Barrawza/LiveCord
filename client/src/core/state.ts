@@ -1,0 +1,229 @@
+import type { Channel, Guild, Message, ServerEvent, Session, User } from "./types";
+
+export type Selection =
+  | { kind: "guild"; guildId: number; channelId: number | null }
+  | { kind: "dm"; channelId: number | null };
+
+export type ConnectionStatus = "idle" | "connecting" | "open" | "reconnecting";
+
+export interface VoiceSession {
+  channelId: number;
+  muted: boolean;
+}
+
+export interface State {
+  session: Session | null;
+  connection: ConnectionStatus;
+  guilds: Guild[];
+  dms: Channel[];
+  messages: Record<number, Message[]>;
+  /** Channels whose history has been fetched at least once. */
+  loaded: Record<number, boolean>;
+  /** True when older history may still exist for a channel. */
+  hasMore: Record<number, boolean>;
+  online: Record<number, boolean>;
+  /** channel id -> user id -> expiry timestamp (ms) */
+  typing: Record<number, Record<number, number>>;
+  /** voice channel id -> users in it */
+  voice: Record<number, number[]>;
+  unread: Record<number, number>;
+  selection: Selection | null;
+  myVoice: VoiceSession | null;
+  notice: string | null;
+}
+
+export const TYPING_TTL_MS = 4000;
+
+export const initialState: State = {
+  session: null,
+  connection: "idle",
+  guilds: [],
+  dms: [],
+  messages: {},
+  loaded: {},
+  hasMore: {},
+  online: {},
+  typing: {},
+  voice: {},
+  unread: {},
+  selection: null,
+  myVoice: null,
+  notice: null,
+};
+
+export type Action =
+  | { type: "session"; session: Session | null }
+  | { type: "connection"; status: ConnectionStatus }
+  | { type: "loaded"; guilds: Guild[]; dms: Channel[] }
+  | { type: "guild_upsert"; guild: Guild }
+  | { type: "dm_upsert"; channel: Channel }
+  | { type: "history"; channelId: number; messages: Message[]; older: boolean; pageSize: number }
+  | { type: "message_local"; message: Message }
+  | { type: "select"; selection: Selection | null }
+  | { type: "event"; event: ServerEvent; now: number }
+  | { type: "my_voice"; voice: VoiceSession | null }
+  | { type: "notice"; message: string | null }
+  | { type: "reset" };
+
+function upsertById<T extends { id: number }>(list: T[], item: T): T[] {
+  return list.some((x) => x.id === item.id) ? list.map((x) => (x.id === item.id ? item : x)) : [...list, item];
+}
+
+function appendMessage(list: Message[] | undefined, m: Message): Message[] {
+  const cur = list ?? [];
+  if (cur.some((x) => x.id === m.id)) return cur;
+  return [...cur, m].sort((a, b) => a.id - b.id);
+}
+
+export function currentChannelId(sel: Selection | null): number | null {
+  return sel ? sel.channelId : null;
+}
+
+export function findChannel(state: State, channelId: number): Channel | undefined {
+  for (const g of state.guilds) {
+    const c = g.channels.find((c) => c.id === channelId);
+    if (c) return c;
+  }
+  return state.dms.find((c) => c.id === channelId);
+}
+
+export function reduce(state: State, action: Action): State {
+  switch (action.type) {
+    case "reset":
+      return { ...initialState };
+    case "session":
+      return { ...initialState, session: action.session };
+    case "connection":
+      return { ...state, connection: action.status };
+    case "notice":
+      return { ...state, notice: action.message };
+    case "loaded":
+      return { ...state, guilds: action.guilds, dms: action.dms };
+    case "guild_upsert":
+      return { ...state, guilds: upsertById(state.guilds, action.guild) };
+    case "dm_upsert":
+      return { ...state, dms: upsertById(state.dms, action.channel) };
+    case "history": {
+      const existing = state.messages[action.channelId] ?? [];
+      const merged = [...action.messages, ...existing].filter(
+        (m, i, arr) => arr.findIndex((x) => x.id === m.id) === i,
+      );
+      merged.sort((a, b) => a.id - b.id);
+      return {
+        ...state,
+        messages: { ...state.messages, [action.channelId]: merged },
+        loaded: { ...state.loaded, [action.channelId]: true },
+        hasMore: {
+          ...state.hasMore,
+          // Only a full page proves there may be more; keep the old answer for the first load of an empty page.
+          [action.channelId]: action.messages.length >= action.pageSize,
+        },
+      };
+    }
+    case "message_local":
+      return {
+        ...state,
+        messages: {
+          ...state.messages,
+          [action.message.channel_id]: appendMessage(state.messages[action.message.channel_id], action.message),
+        },
+      };
+    case "select": {
+      const cid = currentChannelId(action.selection);
+      const unread = { ...state.unread };
+      if (cid !== null) delete unread[cid];
+      return { ...state, selection: action.selection, unread };
+    }
+    case "my_voice":
+      return { ...state, myVoice: action.voice };
+    case "event":
+      return applyEvent(state, action.event, action.now);
+  }
+}
+
+function applyEvent(state: State, ev: ServerEvent, now: number): State {
+  switch (ev.t) {
+    case "ready": {
+      const online: Record<number, boolean> = {};
+      for (const id of ev.online) online[id] = true;
+      const voice: Record<number, number[]> = {};
+      for (const [cid, users] of Object.entries(ev.voice)) voice[Number(cid)] = users;
+      return { ...state, online, voice };
+    }
+    case "presence":
+      return { ...state, online: { ...state.online, [ev.user_id]: ev.online } };
+    case "message_create": {
+      const m = ev.message;
+      const mine = state.session?.user.id === m.author.id;
+      const isOpen = currentChannelId(state.selection) === m.channel_id;
+      const typing = { ...(state.typing[m.channel_id] ?? {}) };
+      delete typing[m.author.id];
+      return {
+        ...state,
+        // Only append to channels whose history is loaded; otherwise the first load fetches it.
+        messages: state.loaded[m.channel_id]
+          ? { ...state.messages, [m.channel_id]: appendMessage(state.messages[m.channel_id], m) }
+          : state.messages,
+        typing: { ...state.typing, [m.channel_id]: typing },
+        unread: !mine && !isOpen ? { ...state.unread, [m.channel_id]: (state.unread[m.channel_id] ?? 0) + 1 } : state.unread,
+      };
+    }
+    case "typing":
+      return {
+        ...state,
+        typing: {
+          ...state.typing,
+          [ev.channel_id]: { ...(state.typing[ev.channel_id] ?? {}), [ev.user_id]: now + TYPING_TTL_MS },
+        },
+      };
+    case "channel_create": {
+      const gid = ev.channel.guild_id;
+      return {
+        ...state,
+        guilds: state.guilds.map((g) =>
+          g.id === gid ? { ...g, channels: upsertById(g.channels, ev.channel) } : g,
+        ),
+      };
+    }
+    case "dm_create":
+      return { ...state, dms: upsertById(state.dms, ev.channel) };
+    case "guild_member_join":
+      return {
+        ...state,
+        guilds: state.guilds.map((g) =>
+          g.id === ev.guild_id ? { ...g, members: upsertById<User>(g.members, ev.user) } : g,
+        ),
+      };
+    case "voice_state": {
+      const voice = { ...state.voice };
+      if (ev.users.length === 0) delete voice[ev.channel_id];
+      else voice[ev.channel_id] = ev.users;
+      return { ...state, voice };
+    }
+    case "voice_error":
+      return { ...state, notice: ev.message, myVoice: null };
+    case "voice_signal":
+      return state;
+  }
+}
+
+/** Users currently typing in a channel (excluding expired entries and the current user). */
+export function typingUsers(state: State, channelId: number, now: number): number[] {
+  const t = state.typing[channelId] ?? {};
+  const me = state.session?.user.id;
+  return Object.entries(t)
+    .filter(([uid, exp]) => exp > now && Number(uid) !== me)
+    .map(([uid]) => Number(uid));
+}
+
+export function userName(state: State, userId: number): string {
+  for (const g of state.guilds) {
+    const u = g.members.find((m) => m.id === userId);
+    if (u) return u.username;
+  }
+  for (const d of state.dms) {
+    const u = d.members?.find((m) => m.id === userId);
+    if (u) return u.username;
+  }
+  return state.session?.user.id === userId ? state.session.user.username : `user ${userId}`;
+}

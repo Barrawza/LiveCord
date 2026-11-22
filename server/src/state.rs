@@ -6,7 +6,7 @@ use std::{
 
 use axum::extract::ws::Message;
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{db, error::AppError};
@@ -73,6 +73,27 @@ impl AppState {
                 for (_, tx) in conns {
                     let _ = tx.send(Message::Text(text.clone().into()));
                 }
+            }
+        }
+    }
+
+    /// Tell `uid` which of `others` are online, and tell the online `others` that `uid` is online.
+    /// Called when two users start sharing a guild or chat, because presence is otherwise only
+    /// announced when a socket connects.
+    pub fn introduce_presence(&self, uid: i64, others: &[i64]) {
+        let me_online = self.is_online(uid);
+        for &o in others.iter().filter(|o| **o != uid) {
+            if self.is_online(o) {
+                self.send_to(
+                    &[uid],
+                    &json!({ "t": "presence", "user_id": o, "online": true }),
+                );
+            }
+            if me_online {
+                self.send_to(
+                    &[o],
+                    &json!({ "t": "presence", "user_id": uid, "online": true }),
+                );
             }
         }
     }

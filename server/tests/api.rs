@@ -900,3 +900,53 @@ async fn websocket_voice_state_and_signalling() {
         .await;
     assert_eq!(v["channel_id"].as_i64(), Some(voice));
 }
+
+#[tokio::test]
+async fn presence_is_announced_when_users_start_sharing_a_guild_or_chat() {
+    let s = spawn().await;
+    let (alice, bob, carol) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    // Everyone is connected BEFORE they share anything.
+    let mut wa = s.ws(&alice).await;
+    let mut wb = s.ws(&bob).await;
+    let mut wc = s.ws(&carol).await;
+    for w in [&mut wa, &mut wb, &mut wc] {
+        let ready = w.wait("ready", |_| true).await;
+        assert_eq!(ready["online"], json!([]));
+    }
+
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    s.join(&alice, gid, &bob).await;
+    wa.wait("presence", |v| {
+        v["user_id"] == bob.id && v["online"] == true
+    })
+    .await;
+    wb.wait("presence", |v| {
+        v["user_id"] == alice.id && v["online"] == true
+    })
+    .await;
+    wc.expect_none("presence").await;
+
+    // A DM opens the same visibility between its two participants.
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/dms",
+            Some(&carol.token),
+            Some(json!({"user_ids": [alice.id]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    wc.wait("presence", |v| {
+        v["user_id"] == alice.id && v["online"] == true
+    })
+    .await;
+    wa.wait("presence", |v| {
+        v["user_id"] == carol.id && v["online"] == true
+    })
+    .await;
+}

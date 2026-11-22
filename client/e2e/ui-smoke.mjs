@@ -340,7 +340,12 @@ try {
   console.error("FATAL", e);
 } finally {
   children.forEach((c) => c.kill());
-  if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+  await new Promise((r) => setTimeout(r, 500)); // let Windows release the database file
+  try {
+    if (dataDir) rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch {
+    /* best-effort temp cleanup */
+  }
 }
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} steps passed. Screenshots: ${shots}`);

@@ -93,9 +93,18 @@ beforeAll(async () => {
   }
 });
 
-afterAll(() => {
-  proc?.kill();
-  rmSync(dataDir, { recursive: true, force: true });
+afterAll(async () => {
+  // On Windows the server keeps its SQLite files locked until it has exited, so wait for it first.
+  if (proc && proc.exitCode === null) {
+    const exited = new Promise<void>((resolve) => proc.once("exit", () => resolve()));
+    proc.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
+  }
+  try {
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch {
+    /* removing the temp folder is best-effort and must never fail the test run */
+  }
 });
 
 describe("Store against a real server", () => {

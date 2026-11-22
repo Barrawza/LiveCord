@@ -15,7 +15,8 @@ const SERVER_PORT = 18081;
 const UI_PORT = 4173;
 const SERVER = `http://127.0.0.1:${SERVER_PORT}`;
 const UI = `http://127.0.0.1:${UI_PORT}`;
-const BIN = fileURLToPath(new URL("../../server/target/debug/discord-lite-server", import.meta.url));
+const EXE = process.platform === "win32" ? ".exe" : "";
+const BIN = fileURLToPath(new URL(`../../server/target/debug/discord-lite-server${EXE}`, import.meta.url));
 const shots = process.argv[2] ?? join(tmpdir(), "dl-shots");
 mkdirSync(shots, { recursive: true });
 
@@ -76,6 +77,7 @@ async function main() {
   start(BIN, [], { env: { ...process.env, DL_BIND: `127.0.0.1:${SERVER_PORT}`, DL_DATA: dataDir } });
   start("npx", ["vite", "preview", "--port", String(UI_PORT), "--strictPort", "--host", "127.0.0.1"], {
     cwd: fileURLToPath(new URL("..", import.meta.url)),
+    shell: process.platform === "win32",
   });
   await waitHttp(`${SERVER}/api/health`);
   await waitHttp(UI);

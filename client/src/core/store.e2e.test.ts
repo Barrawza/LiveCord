@@ -11,7 +11,8 @@ import { Api, ApiError } from "./api";
 import { Store } from "./store";
 import type { VoiceDeps, VoiceLike } from "./voice";
 
-const BIN = fileURLToPath(new URL("../../../server/target/debug/discord-lite-server", import.meta.url));
+const EXE = process.platform === "win32" ? ".exe" : "";
+const BIN = fileURLToPath(new URL(`../../../server/target/debug/discord-lite-server${EXE}`, import.meta.url));
 let proc: ChildProcess;
 let dataDir: string;
 let base: string;

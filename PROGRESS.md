@@ -2,7 +2,7 @@
 Updated: 2026-11-22
 
 ## Status
-Phase 6 (verify/package). Server done (8 tests). Client done: core + React/Fluent UI (24 vitest tests, 20-step two-user browser test incl. real WebRTC audio). Remaining: Tauri shell validation, README, delivery. NSIS installer must be built on Windows.
+COMPLETE on Linux; REMAINING is Windows-only: run `build-windows.ps1` to compile the Tauri shell and produce the NSIS installer, then install/uninstall test it. Server (8 tests) and client (24 vitest tests + 20-step two-user browser test incl. real WebRTC audio) are verified.
 
 ## Done
 - [x] Spec (`docs/SPEC.md`)
@@ -34,6 +34,8 @@ Phase 6 (verify/package). Server done (8 tests). Client done: core + React/Fluen
 | Client tests | `npx vitest run` (unit + e2e against real server binary) | 18 passed, 0 failed |
 | Client typecheck | `npx tsc --noEmit` | pass |
 | Client build | `npm run build` | pass |
+| Tauri config | validated against `@tauri-apps/cli/config.schema.json` (jsonschema) | 0 errors |
+| Tauri shell compile | `cargo check` in src-tauri on Linux | NOT possible: missing GTK system libs; needs Windows build |
 | Browser UI test | `node e2e/ui-smoke.mjs` (Chromium, 2 users, real server) | 20/20 steps, repeated runs |
 | Server binary | curl health/register/me/guild against built binary | pass |
 
@@ -51,4 +53,4 @@ Phase 6 (verify/package). Server done (8 tests). Client done: core + React/Fluen
 - Window would be see-through on Windows 10 (no Mica): page is only transparent when Windows 11 is detected.
 
 ## Next step
-Validate Tauri shell config as far as possible on Linux, write README (run server, build installer on Windows), zip and deliver.
+On the Windows PC: `.\build-windows.ps1`, then install the generated `*-setup.exe`, sign in against a running server, and test chat/voice/uninstall. Record results here.

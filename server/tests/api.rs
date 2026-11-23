@@ -950,3 +950,227 @@ async fn presence_is_announced_when_users_start_sharing_a_guild_or_chat() {
     })
     .await;
 }
+
+async fn put_avatar(s: &Srv, token: &str, data: Vec<u8>) -> (StatusCode, Value) {
+    let part = reqwest::multipart::Part::bytes(data)
+        .file_name("me.png")
+        .mime_str("image/png")
+        .unwrap();
+    let r = s
+        .http
+        .post(format!("http://{}/api/me/avatar", s.base))
+        .bearer_auth(token)
+        .multipart(reqwest::multipart::Form::new().part("file", part))
+        .send()
+        .await
+        .unwrap();
+    (r.status(), r.json::<Value>().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn profile_photo_upload_validation_serving_and_live_update() {
+    let s = spawn().await;
+    let (alice, bob) = (s.register("alice").await, s.register("bob").await);
+    let g = s.guild(&alice, "Team").await;
+    s.join(&alice, g["id"].as_i64().unwrap(), &bob).await;
+    let mut wb = s.ws(&bob).await;
+    wb.wait("ready", |_| true).await;
+
+    // a new user has no photo
+    let (_, me) = s
+        .call(Method::GET, "/api/me", Some(&alice.token), None)
+        .await;
+    assert!(me["avatar"].is_null());
+
+    // not an image, even though it claims to be a PNG
+    let (st, v) = put_avatar(&s, &alice.token, b"<html>not an image</html>".to_vec()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    // too large
+    let mut big = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    big.resize(2 * 1024 * 1024 + 1, 0);
+    let (st, _) = put_avatar(&s, &alice.token, big).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // anonymous
+    let (st, _) = put_avatar(
+        &s,
+        "bogus",
+        vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1],
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // valid photo: stored, versioned, announced to people sharing a guild
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 9, 9];
+    let (st, v) = put_avatar(&s, &alice.token, png.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let version = v["avatar"].as_i64().expect("avatar version");
+    let ev = wb
+        .wait("user_update", |e| e["user"]["id"] == alice.id)
+        .await;
+    assert_eq!(ev["user"]["avatar"].as_i64(), Some(version));
+
+    // everyone signed in can fetch it, with the right type; the avatar appears in members and messages
+    let r = s
+        .http
+        .get(format!("http://{}/api/users/{}/avatar", s.base, alice.id))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.bytes().await.unwrap().to_vec(), png);
+    let r = s
+        .http
+        .get(format!(
+            "http://{}/api/users/{}/avatar?token={}",
+            s.base, alice.id, bob.token
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "images load through ?token= in <img>"
+    );
+    let (_, gd) = s
+        .call(
+            Method::GET,
+            &format!("/api/guilds/{}", g["id"]),
+            Some(&bob.token),
+            None,
+        )
+        .await;
+    let a = gd["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == alice.id)
+        .unwrap();
+    assert_eq!(a["avatar"].as_i64(), Some(version));
+    let r = s
+        .http
+        .get(format!("http://{}/api/users/{}/avatar", s.base, bob.id))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "bob never set a photo");
+
+    // removing it
+    let (st, v) = s
+        .call(Method::DELETE, "/api/me/avatar", Some(&alice.token), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(v["avatar"].is_null());
+    let ev = wb
+        .wait("user_update", |e| e["user"]["avatar"].is_null())
+        .await;
+    assert_eq!(ev["user"]["id"], alice.id);
+    let r = s
+        .http
+        .get(format!("http://{}/api/users/{}/avatar", s.base, alice.id))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn calls_in_direct_messages_ring_the_other_person() {
+    let s = spawn().await;
+    let (alice, bob, carol) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    let (st, dm) = s
+        .call(
+            Method::POST,
+            "/api/dms",
+            Some(&alice.token),
+            Some(json!({"user_ids": [bob.id]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{dm}");
+    let cid = dm["id"].as_i64().unwrap();
+
+    let mut wa = s.ws(&alice).await;
+    let mut wb = s.ws(&bob).await;
+    let mut wc = s.ws(&carol).await;
+    for w in [&mut wa, &mut wb, &mut wc] {
+        w.wait("ready", |_| true).await;
+    }
+
+    // an outsider cannot join or hear about the call
+    wc.send(json!({"t": "voice_join", "channel_id": cid})).await;
+    wc.expect_none("voice_state").await;
+
+    // alice starts the call: bob is rung (once), carol hears nothing
+    wa.send(json!({"t": "voice_join", "channel_id": cid})).await;
+    // (the roster update is sent first, then the ring)
+    let v = wb.wait("voice_state", |_| true).await;
+    assert_eq!(v["users"], json!([alice.id]));
+    let ring = wb.wait("call_ring", |_| true).await;
+    assert_eq!(
+        (ring["channel_id"].as_i64(), ring["from"].as_i64()),
+        (Some(cid), Some(alice.id))
+    );
+    wc.expect_none("call_ring").await;
+    wa.expect_none("call_ring").await;
+
+    // bob answering does not ring anyone again; signalling works inside the DM call
+    wb.send(json!({"t": "voice_join", "channel_id": cid})).await;
+    wa.wait("voice_state", |v| v["users"].as_array().unwrap().len() == 2)
+        .await;
+    wa.expect_none("call_ring").await;
+    wa.send(json!({"t": "voice_signal", "to": bob.id, "data": {"type": "offer", "sdp": "x"}}))
+        .await;
+    wb.wait("voice_signal", |v| v["from"] == alice.id).await;
+    wa.send(json!({"t": "voice_leave"})).await;
+    wb.send(json!({"t": "voice_leave"})).await;
+
+    // a later call rings again
+    wb.send(json!({"t": "voice_join", "channel_id": cid})).await;
+    let ring = wa.wait("call_ring", |_| true).await;
+    assert_eq!(ring["from"].as_i64(), Some(bob.id));
+}
+
+#[tokio::test]
+async fn config_and_update_files() {
+    let s = spawn().await;
+    let (st, v) = s.call(Method::GET, "/api/config", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(v["server_version"].is_string());
+
+    // update files are served without login, only from <data>/updates, never outside it
+    let updates = s._dir.path().join("updates");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::write(updates.join("latest.json"), r#"{"version":"9.9.9"}"#).unwrap();
+    std::fs::write(s._dir.path().join("secret.txt"), "secret").unwrap();
+    let r = s
+        .http
+        .get(format!("http://{}/updates/latest.json", s.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "application/json");
+    assert_eq!(r.json::<Value>().await.unwrap()["version"], "9.9.9");
+    for bad in [
+        "missing.json",
+        "..%2Fsecret.txt",
+        "%2e%2e%2fsecret.txt",
+        ".hidden",
+    ] {
+        let r = s
+            .http
+            .get(format!("http://{}/updates/{bad}", s.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
+    }
+}

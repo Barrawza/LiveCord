@@ -65,7 +65,58 @@ pub fn init(c: &Connection) -> Res<()> {
          CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel_id, id);
          CREATE INDEX IF NOT EXISTS idx_channels_guild ON channels(guild_id);",
     )?;
+    migrate(c)?;
     Ok(())
+}
+
+/// Additive migrations for databases created by earlier versions (never destructive).
+fn migrate(c: &Connection) -> Res<()> {
+    let has = |col: &str| -> Res<bool> {
+        let mut st = c.prepare("PRAGMA table_info(users)")?;
+        let names = st
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(names.iter().any(|n| n == col))
+    };
+    if !has("avatar_v")? {
+        c.execute("ALTER TABLE users ADD COLUMN avatar_v INTEGER", [])?;
+    }
+    if !has("avatar_mime")? {
+        c.execute("ALTER TABLE users ADD COLUMN avatar_mime TEXT", [])?;
+    }
+    Ok(())
+}
+
+/// Public JSON shape of a user. `avatar` is a version number (null = no photo) used for cache busting.
+pub fn user_value(id: i64, username: String, avatar: Option<i64>) -> Value {
+    json!({ "id": id, "username": username, "avatar": avatar })
+}
+
+pub fn set_avatar(c: &Connection, uid: i64, mime: &str) -> Res<i64> {
+    let v = now_ms();
+    c.execute(
+        "UPDATE users SET avatar_v = ?2, avatar_mime = ?3 WHERE id = ?1",
+        params![uid, v, mime],
+    )?;
+    Ok(v)
+}
+
+pub fn clear_avatar(c: &Connection, uid: i64) -> Res<()> {
+    c.execute(
+        "UPDATE users SET avatar_v = NULL, avatar_mime = NULL WHERE id = ?1",
+        params![uid],
+    )?;
+    Ok(())
+}
+
+/// (mime, version) of a user's avatar, if they have one.
+pub fn avatar_info(c: &Connection, uid: i64) -> Res<Option<(String, i64)>> {
+    Ok(c.query_row(
+        "SELECT avatar_mime, avatar_v FROM users WHERE id = ?1 AND avatar_v IS NOT NULL",
+        params![uid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?)
 }
 
 // ---------- users & sessions ----------
@@ -118,9 +169,9 @@ pub fn delete_session(c: &Connection, token: &str) -> Res<()> {
 
 pub fn user_json(c: &Connection, id: i64) -> Res<Value> {
     c.query_row(
-        "SELECT id, username FROM users WHERE id = ?1",
+        "SELECT id, username, avatar_v FROM users WHERE id = ?1",
         params![id],
-        |r| Ok(json!({ "id": r.get::<_, i64>(0)?, "username": r.get::<_, String>(1)? })),
+        |r| Ok(user_value(r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .optional()?
     .ok_or(AppError::NotFound)
@@ -129,10 +180,10 @@ pub fn user_json(c: &Connection, id: i64) -> Res<Value> {
 pub fn search_users(c: &Connection, q: &str, limit: i64) -> Res<Vec<Value>> {
     let pattern = format!("%{}%", q.replace(['%', '_'], ""));
     let mut st = c.prepare(
-        "SELECT id, username FROM users WHERE username LIKE ?1 ORDER BY username LIMIT ?2",
+        "SELECT id, username, avatar_v FROM users WHERE username LIKE ?1 ORDER BY username LIMIT ?2",
     )?;
     let rows = st.query_map(params![pattern, limit], |r| {
-        Ok(json!({ "id": r.get::<_, i64>(0)?, "username": r.get::<_, String>(1)? }))
+        Ok(user_value(r.get(0)?, r.get(1)?, r.get(2)?))
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
@@ -464,7 +515,7 @@ pub fn insert_message(
 pub fn message_json(c: &Connection, id: i64) -> Res<Value> {
     c.query_row(
         "SELECT m.id, m.channel_id, m.content, m.created_at, u.id, u.username,
-                a.id, a.filename, a.mime, a.size
+                a.id, a.filename, a.mime, a.size, u.avatar_v
          FROM messages m
          JOIN users u ON u.id = m.author_id
          LEFT JOIN attachments a ON a.id = m.attachment_id
@@ -485,7 +536,7 @@ pub fn message_json(c: &Connection, id: i64) -> Res<Value> {
                 "channel_id": r.get::<_, i64>(1)?,
                 "content": r.get::<_, String>(2)?,
                 "created_at": r.get::<_, i64>(3)?,
-                "author": { "id": r.get::<_, i64>(4)?, "username": r.get::<_, String>(5)? },
+                "author": user_value(r.get(4)?, r.get(5)?, r.get(10)?),
                 "attachment": attachment,
             }))
         },

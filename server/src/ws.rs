@@ -149,7 +149,12 @@ async fn handle_client_event(st: &AppState, uid: i64, v: Value) {
                 let ok = st
                     .with_db(move |c| {
                         Ok(match db::channel_info(c, cid)? {
-                            Some((_, kind)) if kind == "voice" => db::can_access(c, cid, uid)?,
+                            // server voice channels, and calls inside DMs / group chats
+                            Some((_, kind))
+                                if matches!(kind.as_str(), "voice" | "dm" | "group") =>
+                            {
+                                db::can_access(c, cid, uid)?
+                            }
                             _ => false,
                         })
                     })
@@ -183,6 +188,7 @@ async fn handle_client_event(st: &AppState, uid: i64, v: Value) {
                 };
                 if joined {
                     broadcast_voice_state(st, cid).await;
+                    ring_if_new_call(st, cid, uid).await;
                 } else {
                     st.send_to(
                         &[uid],
@@ -248,5 +254,35 @@ async fn broadcast_voice_state(st: &AppState, cid: i64) {
     st.send_to(
         &members,
         &json!({ "t": "voice_state", "channel_id": cid, "users": users }),
+    );
+}
+
+/// When the first person joins a call in a DM or group chat, ring everyone else in it.
+async fn ring_if_new_call(st: &AppState, cid: i64, caller: i64) {
+    let alone = st
+        .hub
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .voice
+        .get(&cid)
+        .is_some_and(|r| r.len() == 1);
+    if !alone {
+        return;
+    }
+    let others = st
+        .with_db(move |c| {
+            Ok(match db::channel_info(c, cid)? {
+                Some((None, kind)) if kind == "dm" || kind == "group" => {
+                    db::channel_member_ids(c, cid)?
+                }
+                _ => vec![],
+            })
+        })
+        .await
+        .unwrap_or_default();
+    let others: Vec<i64> = others.into_iter().filter(|u| *u != caller).collect();
+    st.send_to(
+        &others,
+        &json!({ "t": "call_ring", "channel_id": cid, "from": caller }),
     );
 }

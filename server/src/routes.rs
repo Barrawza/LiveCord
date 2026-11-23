@@ -22,6 +22,7 @@ use crate::{
 };
 
 pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 const SAFE_INLINE_MIME: [&str; 5] = [
     "image/png",
     "image/jpeg",
@@ -37,6 +38,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
+        .route(
+            "/api/me/avatar",
+            post(set_avatar)
+                .delete(delete_avatar)
+                .layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 64 * 1024)),
+        )
+        .route("/api/users/{id}/avatar", get(get_avatar))
+        .route("/api/config", get(config))
+        .route("/updates/{file}", get(update_file))
         .route("/api/users/search", get(search_users))
         .route("/api/guilds", get(list_guilds).post(create_guild))
         .route("/api/guilds/join", post(join_guild))
@@ -639,5 +649,157 @@ async fn download(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    Ok(resp)
+}
+
+// ---------- avatars ----------
+
+/// Identify an image by its magic bytes; the declared content type is never trusted.
+fn sniff_image(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn avatar_path(st: &AppState, uid: i64) -> std::path::PathBuf {
+    st.upload_dir.join(format!("avatar-{uid}"))
+}
+
+/// Tell the user and everyone who shares a guild/chat with them that their profile changed.
+async fn announce_user_update(st: &AppState, uid: i64) -> Res<Value> {
+    let (user, peers) = st
+        .with_db(move |c| Ok((db::user_json(c, uid)?, db::peers(c, uid)?)))
+        .await?;
+    let mut targets = peers;
+    targets.push(uid);
+    st.send_to(&targets, &json!({ "t": "user_update", "user": user }));
+    Ok(user)
+}
+
+async fn set_avatar(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    mut mp: Multipart,
+) -> Res<Json<Value>> {
+    let field = loop {
+        match mp
+            .next_field()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("bad upload: {e}")))?
+        {
+            Some(f) if f.name() == Some("file") => break f,
+            Some(_) => continue,
+            None => return Err(AppError::BadRequest("missing 'file' field".into())),
+        }
+    };
+    let data = field
+        .bytes()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("bad upload: {e}")))?;
+    if data.is_empty() {
+        return Err(AppError::BadRequest("empty file".into()));
+    }
+    if data.len() > MAX_AVATAR_BYTES {
+        return Err(AppError::BadRequest(
+            "profile photo too large (max 2 MB)".into(),
+        ));
+    }
+    let mime = sniff_image(&data).ok_or_else(|| {
+        AppError::BadRequest("profile photo must be a PNG, JPEG, GIF or WebP image".into())
+    })?;
+    let uid = auth.id;
+    tokio::fs::write(avatar_path(&st, uid), &data).await?;
+    st.with_db(move |c| db::set_avatar(c, uid, mime)).await?;
+    Ok(Json(announce_user_update(&st, uid).await?))
+}
+
+async fn delete_avatar(State(st): State<AppState>, auth: AuthUser) -> Res<Json<Value>> {
+    let uid = auth.id;
+    st.with_db(move |c| db::clear_avatar(c, uid)).await?;
+    let _ = tokio::fs::remove_file(avatar_path(&st, uid)).await;
+    Ok(Json(announce_user_update(&st, uid).await?))
+}
+
+async fn get_avatar(
+    State(st): State<AppState>,
+    _auth: AuthUser,
+    Path(uid): Path<i64>,
+) -> Res<Response> {
+    let (mime, _) = st
+        .with_db(move |c| db::avatar_info(c, uid))
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let bytes = tokio::fs::read(avatar_path(&st, uid))
+        .await
+        .map_err(|_| AppError::NotFound)?;
+    let mut resp = bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    // The client puts the avatar version in the URL, so a changed photo is a new URL.
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+// ---------- config & app updates ----------
+
+/// Public, non-secret settings the client needs. `DL_GIPHY_KEY` enables the GIF picker
+/// (a Giphy API key is designed to be used from clients).
+async fn config() -> Json<Value> {
+    let key = std::env::var("DL_GIPHY_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty());
+    Json(json!({ "giphy_key": key, "server_version": env!("CARGO_PKG_VERSION") }))
+}
+
+/// Serves files from `<data>/updates` (latest.json, installers, signatures) without login,
+/// because the desktop updater downloads them before anyone is signed in.
+async fn update_file(State(st): State<AppState>, Path(file): Path<String>) -> Res<Response> {
+    let ok = !file.is_empty()
+        && file.len() <= 128
+        && !file.starts_with('.')
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !ok {
+        return Err(AppError::NotFound);
+    }
+    let dir = st
+        .upload_dir
+        .parent()
+        .map(|p| p.join("updates"))
+        .ok_or(AppError::NotFound)?;
+    let bytes = tokio::fs::read(dir.join(&file))
+        .await
+        .map_err(|_| AppError::NotFound)?;
+    let ctype = if file.ends_with(".json") {
+        "application/json"
+    } else if file.ends_with(".sig") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    };
+    let mut resp = bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(resp)
 }

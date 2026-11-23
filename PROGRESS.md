@@ -1,5 +1,10 @@
 # Discord-lite — progress
-Updated: 2026-11-22
+Updated: 2026-11-23
+
+## 0.2.0 (2026-11-23)
+Added: DM/group calls with ringing, profile photos, noise suppression (+ gate, mic test), emoji picker, GIF picker (Giphy via server key), restyle, signed auto-update (Tauri updater, server hosts /updates), config endpoint.
+Verified here: server 11 integration tests + clippy; client tsc, 47 vitest (incl. e2e against real server), 26-step two-user Chromium test (DM call with real WebRTC audio, photo, emoji, GIF with mocked Giphy, mic test); Tauri shell now COMPILES on Linux (cargo check/clippy/test, 3 tests incl. updater config parse).
+NOT verified: the Windows NSIS build + real update installation (needs Windows), real Giphy (not reachable from the sandbox), noise-suppression quality on real microphones, WebView2 behaviour.
 
 ## Status
 COMPLETE on Linux; REMAINING is Windows-only: run `build-windows.ps1` to compile the Tauri shell and produce the NSIS installer, then install/uninstall test it. Server (8 tests) and client (24 vitest tests + 20-step two-user browser test incl. real WebRTC audio) are verified.

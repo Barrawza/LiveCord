@@ -2,10 +2,17 @@
   build-windows.ps1 - builds the server and the desktop client installer on Windows.
   Run from the project root:  powershell -ExecutionPolicy Bypass -File .\build-windows.ps1
   Requires: Rust (MSVC), Visual Studio Build Tools (C++), Node.js LTS, WebView2 runtime.
-  NOTE: written on Linux and not yet run on Windows. Read its output; it stops at the first error.
+  Options:  -SkipTests   skip the server/client test steps (faster rebuilds)
+  NOTE: written on Linux. Read its output; it stops at the first error.
 #>
+param([switch]$SkipTests)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+
+# A running server locks its .exe, so cargo cannot rebuild it. Say so instead of failing halfway.
+if (Get-Process -Name 'discord-lite-server' -ErrorAction SilentlyContinue) {
+    throw "discord-lite-server.exe is running. Stop it first (Ctrl+C in its window, or: Stop-Process -Name discord-lite-server), then run this again."
+}
 
 function Step($label, [scriptblock]$cmd) {
     Write-Host "`n== $label" -ForegroundColor Cyan
@@ -21,14 +28,18 @@ foreach ($tool in 'cargo', 'node', 'npm') {
 
 Push-Location (Join-Path $root 'server')
 try {
-    Step 'Server tests'          { cargo test }
+    if (-not $SkipTests) { Step 'Server tests' { cargo test } }
     Step 'Server release build'  { cargo build --release }
 } finally { Pop-Location }
 
 Push-Location (Join-Path $root 'client')
 try {
     Step 'Client dependencies'   { npm ci }
-    Step 'Client unit tests'     { npm test }
+    if (-not $SkipTests) { Step 'Client unit tests' { npm test } }
+    Step 'Update signing key'    { node scripts/prepare-updater.mjs }
+    # The installer is signed so installed apps can verify updates; the key stays in client\src-tauri\keys.
+    $env:TAURI_SIGNING_PRIVATE_KEY_PATH = (Join-Path $root 'client\src-tauri\keys\updater.key')
+    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
     Step 'Installer build'       { npm run tauri build }
 } finally { Pop-Location }
 

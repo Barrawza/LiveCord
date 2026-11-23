@@ -1,3 +1,4 @@
+import { defaultAudioSettings, openMic, type AudioSettings, type MicHandle } from "./audio";
 import type { ClientEvent } from "./types";
 
 export interface VoicePlan {
@@ -40,6 +41,8 @@ export interface VoiceDeps {
   send(ev: ClientEvent): void;
   onError(message: string): void;
   iceServers?: RTCIceServer[];
+  /** Current microphone settings (read when joining). */
+  audio?: () => AudioSettings;
 }
 
 interface Peer {
@@ -54,12 +57,17 @@ export interface VoiceLike {
   leave(): void;
   dispose(): void;
   setMuted(muted: boolean): void;
+  /** Apply changed microphone settings to a running call. */
+  updateAudio?(settings: AudioSettings): Promise<void>;
+  /** Input level in dBFS for a meter; optional. */
+  level?(): number;
   handleState(channelId: number, users: number[]): void;
   handleSignal(from: number, data: unknown): Promise<void>;
 }
 
 /** Mesh WebRTC audio: one RTCPeerConnection per other person in the channel. */
 export class VoiceManager implements VoiceLike {
+  private mic: MicHandle | null = null;
   private stream: MediaStream | null = null;
   private peers = new Map<number, Peer>();
   private channelId: number | null = null;
@@ -69,25 +77,20 @@ export class VoiceManager implements VoiceLike {
   constructor(private readonly deps: VoiceDeps) {}
 
   async join(channelId: number): Promise<void> {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error("Microphone access is not available in this window.");
-    }
-    try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-    } catch (e) {
-      const name = e instanceof DOMException ? e.name : "";
-      if (name === "NotAllowedError" || name === "SecurityError") {
-        throw new Error("Microphone permission was denied. Allow microphone access in Windows privacy settings.");
-      }
-      if (name === "NotFoundError") throw new Error("No microphone was found.");
-      throw new Error("Could not open the microphone.");
-    }
+    this.mic = await openMic(this.deps.audio?.() ?? defaultAudioSettings);
+    this.stream = this.mic.stream;
     this.stream.getAudioTracks().forEach((t) => (t.enabled = !this.muted));
     this.channelId = channelId;
     this.hasJoined = false;
     this.deps.send({ t: "voice_join", channel_id: channelId });
+  }
+
+  async updateAudio(settings: AudioSettings): Promise<void> {
+    await this.mic?.update(settings);
+  }
+
+  level(): number {
+    return this.mic?.level() ?? -120;
   }
 
   setMuted(muted: boolean): void {
@@ -142,7 +145,8 @@ export class VoiceManager implements VoiceLike {
 
   dispose(): void {
     [...this.peers.keys()].forEach((id) => this.closePeer(id));
-    this.stream?.getTracks().forEach((t) => t.stop());
+    this.mic?.stop();
+    this.mic = null;
     this.stream = null;
     this.channelId = null;
     this.hasJoined = false;

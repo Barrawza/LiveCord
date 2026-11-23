@@ -52,3 +52,88 @@ html.tauri body {
     display: none;
   }
 }
+
+/* ---- look & feel ---- */
+
+/* Behind the side panels (when Mica is not available) a soft gradient replaces the flat colour. */
+.app-dark {
+  background: linear-gradient(160deg, #1d1840 0%, #14141d 52%, #0e1b2c 100%) !important;
+}
+.app-light {
+  background: linear-gradient(160deg, #e9e6ff 0%, #f6f6fb 52%, #e3f0ff 100%) !important;
+}
+html.tauri .app-dark,
+html.tauri .app-light {
+  background: transparent !important;
+}
+
+@keyframes ringPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(124, 112, 238, 0.65);
+  }
+  70% {
+    box-shadow: 0 0 0 14px rgba(124, 112, 238, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(124, 112, 238, 0);
+  }
+}
+
+@keyframes floaty {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(30px, -24px, 0) scale(1.08);
+  }
+}
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.msg-in {
+  animation: fadeUp 160ms ease-out;
+}
+
+.login-bg {
+  position: relative;
+  overflow: hidden;
+}
+.login-bg::before,
+.login-bg::after {
+  content: "";
+  position: absolute;
+  width: 46vmax;
+  height: 46vmax;
+  border-radius: 50%;
+  filter: blur(80px);
+  opacity: 0.5;
+  animation: floaty 16s ease-in-out infinite;
+  pointer-events: none;
+}
+.login-bg::before {
+  background: #7c70ee;
+  top: -18vmax;
+  left: -12vmax;
+}
+.login-bg::after {
+  background: #2bb7d9;
+  bottom: -20vmax;
+  right: -14vmax;
+  animation-delay: -8s;
+}
+.login-card {
+  position: relative;
+  z-index: 1;
+  backdrop-filter: blur(22px) saturate(1.3);
+  -webkit-backdrop-filter: blur(22px) saturate(1.3);
+}

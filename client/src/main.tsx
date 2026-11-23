@@ -1,8 +1,9 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { FluentProvider, webDarkTheme, webLightTheme } from "@fluentui/react-components";
+import { FluentProvider } from "@fluentui/react-components";
 import App from "./App";
 import { detectMica } from "./core/platform";
+import { darkTheme, lightTheme } from "./theme";
 import "./styles.css";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -43,7 +44,8 @@ function Root() {
   const mica = useMica();
   return (
     <FluentProvider
-      theme={dark ? webDarkTheme : webLightTheme}
+      theme={dark ? darkTheme : lightTheme}
+      className={dark ? "app-dark" : "app-light"}
       style={{ height: "100%", background: mica ? "transparent" : undefined }}
     >
       <App />

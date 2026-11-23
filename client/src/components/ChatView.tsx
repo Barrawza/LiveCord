@@ -4,6 +4,9 @@ import {
   Button,
   Caption1,
   Spinner,
+  Popover,
+  PopoverSurface,
+  PopoverTrigger,
   Subtitle2,
   Text,
   Textarea,
@@ -12,12 +15,15 @@ import {
   mergeClasses,
   tokens,
 } from "@fluentui/react-components";
-import { ArrowDownload24Regular, Attach24Regular, Dismiss16Regular, Send24Filled } from "@fluentui/react-icons";
+import { ArrowDownload24Regular, Attach24Regular, Dismiss16Regular, EmojiSmileSlight24Regular, Gif24Regular, Send24Filled } from "@fluentui/react-icons";
+import { isGifUrl, type Gif } from "../core/gifs";
 import { MAX_UPLOAD_BYTES, formatSize, formatTime, isImage, startsGroup, typingLabel } from "../core/format";
 import { typingUsers, userName } from "../core/state";
 import type { Message } from "../core/types";
 import { store, useAppState, useNow } from "../hooks";
 import { UserAvatar } from "./common";
+import { EmojiPicker } from "./EmojiPicker";
+import { GifPicker } from "./GifPicker";
 
 const useStyles = makeStyles({
   root: { display: "flex", flexDirection: "column", flex: 1, minWidth: 0, minHeight: 0 },
@@ -41,9 +47,20 @@ const useStyles = makeStyles({
     border: `1px solid ${tokens.colorNeutralStroke2}`,
     backgroundColor: tokens.colorNeutralBackground3,
   },
+  gif: { maxWidth: "min(320px, 100%)", maxHeight: "260px", borderRadius: tokens.borderRadiusLarge, marginTop: "4px", display: "block" },
   composerWrap: { padding: "8px 16px 4px", display: "flex", flexDirection: "column", gap: "6px" },
-  composer: { display: "flex", alignItems: "flex-end", gap: "6px" },
-  textarea: { flex: 1, backgroundColor: "transparent" },
+  composer: {
+    display: "flex",
+    alignItems: "flex-end",
+    gap: "2px",
+    padding: "4px 6px",
+    borderRadius: "22px",
+    backgroundColor: tokens.colorNeutralBackground3,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    ":focus-within": { border: `1px solid ${tokens.colorBrandStroke1}` },
+  },
+  textarea: { flex: 1, backgroundColor: "transparent", border: "none", boxShadow: "none", outline: "none", "::after": { display: "none" } },
+  popover: { padding: "8px" },
   chip: { display: "inline-flex", alignItems: "center", gap: "6px", alignSelf: "flex-start", padding: "2px 4px 2px 10px", borderRadius: tokens.borderRadiusCircular, backgroundColor: tokens.colorNeutralBackground3 },
   status: { height: "20px", padding: "0 20px 4px", color: tokens.colorNeutralForeground3 },
 });
@@ -107,6 +124,10 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
   const [file, setFile] = useState<File | null>(null);
   const [sending, setSending] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const textRef = useRef<HTMLTextAreaElement>(null);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [gifOpen, setGifOpen] = useState(false);
+  const dark = typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
 
   useEffect(() => {
     setDraft("");
@@ -161,6 +182,29 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
     }
   };
 
+  const insertEmoji = (emoji: string) => {
+    const el = textRef.current;
+    const start = el?.selectionStart ?? draft.length;
+    const end = el?.selectionEnd ?? draft.length;
+    const next = draft.slice(0, start) + emoji + draft.slice(end);
+    if (next.length > 4000) return;
+    setDraft(next);
+    store.notifyTyping(channelId);
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(start + emoji.length, start + emoji.length);
+    });
+  };
+
+  const sendGif = async (gif: Gif) => {
+    setGifOpen(false);
+    try {
+      await store.sendMessage(channelId, gif.url);
+    } catch (e) {
+      store.setNotice(e instanceof Error ? e.message : "Could not send the GIF");
+    }
+  };
+
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -209,9 +253,9 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
         {messages?.map((m, i) => {
           const head = startsGroup(messages[i - 1], m);
           return (
-            <div key={m.id} className={mergeClasses(s.row, head && s.rowStart)}>
+            <div key={m.id} className={mergeClasses(s.row, head && s.rowStart, "msg-in")}>
               <div className={s.gutter}>
-                {head ? <UserAvatar name={m.author.username} /> : <span className={s.hoverTime}>{formatTime(m.created_at, now).slice(-5)}</span>}
+                {head ? <UserAvatar userId={m.author.id} name={m.author.username} /> : <span className={s.hoverTime}>{formatTime(m.created_at, now).slice(-5)}</span>}
               </div>
               <div className={s.body}>
                 {head && (
@@ -220,7 +264,13 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
                     <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>{formatTime(m.created_at, now)}</Caption1>
                   </div>
                 )}
-                {m.content && <Text className={s.text} block>{m.content}</Text>}
+                {isGifUrl(m.content) ? (
+                  <a href={m.content.trim()} target="_blank" rel="noreferrer noopener">
+                    <img className={s.gif} src={m.content.trim()} alt="GIF" loading="lazy" />
+                  </a>
+                ) : (
+                  m.content && <Text className={s.text} block>{m.content}</Text>
+                )}
                 <AttachmentView message={m} />
               </div>
             </div>
@@ -254,7 +304,10 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
             <Button appearance="subtle" icon={<Attach24Regular />} onClick={() => fileInput.current?.click()} aria-label="Attach a file" />
           </Tooltip>
           <Textarea
+            ref={textRef}
             className={s.textarea}
+            style={{ border: "none", background: "transparent", boxShadow: "none" }}
+            textarea={{ style: { backgroundColor: "transparent" } }}
             appearance="outline"
             resize="none"
             rows={1}
@@ -275,6 +328,24 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
               }
             }}
           />
+          <Popover open={emojiOpen} onOpenChange={(_, d) => setEmojiOpen(d.open)} positioning="above-end" trapFocus>
+            <PopoverTrigger disableButtonEnhancement>
+              <Tooltip content="Emoji" relationship="label">
+                <Button appearance="subtle" icon={<EmojiSmileSlight24Regular />} aria-label="Emoji" />
+              </Tooltip>
+            </PopoverTrigger>
+            <PopoverSurface className={s.popover}>
+              <EmojiPicker dark={dark} onPick={insertEmoji} />
+            </PopoverSurface>
+          </Popover>
+          <Popover open={gifOpen} onOpenChange={(_, d) => setGifOpen(d.open)} positioning="above-end" trapFocus>
+            <PopoverTrigger disableButtonEnhancement>
+              <Tooltip content="GIF" relationship="label">
+                <Button appearance="subtle" icon={<Gif24Regular />} aria-label="GIF" />
+              </Tooltip>
+            </PopoverTrigger>
+            <PopoverSurface className={s.popover}>{gifOpen && <GifPicker onPick={(g) => void sendGif(g)} />}</PopoverSurface>
+          </Popover>
           <Tooltip content="Send (Enter)" relationship="label">
             <Button
               appearance="primary"

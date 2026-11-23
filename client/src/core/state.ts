@@ -29,6 +29,8 @@ export interface State {
   unread: Record<number, number>;
   selection: Selection | null;
   myVoice: VoiceSession | null;
+  /** Someone started a call in a DM / group chat and we have not answered yet. */
+  incomingCall: { channelId: number; from: number } | null;
   notice: string | null;
 }
 
@@ -48,6 +50,7 @@ export const initialState: State = {
   unread: {},
   selection: null,
   myVoice: null,
+  incomingCall: null,
   notice: null,
 };
 
@@ -62,6 +65,7 @@ export type Action =
   | { type: "select"; selection: Selection | null }
   | { type: "event"; event: ServerEvent; now: number }
   | { type: "my_voice"; voice: VoiceSession | null }
+  | { type: "dismiss_call" }
   | { type: "notice"; message: string | null }
   | { type: "reset" };
 
@@ -135,7 +139,15 @@ export function reduce(state: State, action: Action): State {
       return { ...state, selection: action.selection, unread };
     }
     case "my_voice":
-      return { ...state, myVoice: action.voice };
+      return {
+        ...state,
+        myVoice: action.voice,
+        // answering (or starting) a call ends any ringing for that chat
+        incomingCall:
+          action.voice && state.incomingCall?.channelId === action.voice.channelId ? null : state.incomingCall,
+      };
+    case "dismiss_call":
+      return { ...state, incomingCall: null };
     case "event":
       return applyEvent(state, action.event, action.now);
   }
@@ -198,7 +210,30 @@ function applyEvent(state: State, ev: ServerEvent, now: number): State {
       const voice = { ...state.voice };
       if (ev.users.length === 0) delete voice[ev.channel_id];
       else voice[ev.channel_id] = ev.users;
-      return { ...state, voice };
+      // the caller hung up before anyone answered: stop ringing
+      const ringing = state.incomingCall;
+      const stillRinging = ringing && (ringing.channelId !== ev.channel_id || ev.users.length > 0);
+      return { ...state, voice, incomingCall: stillRinging ? ringing : null };
+    }
+    case "call_ring":
+      // never interrupt someone who is already in a call
+      if (state.myVoice) return state;
+      return { ...state, incomingCall: { channelId: ev.channel_id, from: ev.from } };
+    case "user_update": {
+      const u = ev.user;
+      const swap = (x: User): User => (x.id === u.id ? { ...x, ...u } : x);
+      return {
+        ...state,
+        session: state.session && state.session.user.id === u.id ? { ...state.session, user: swap(state.session.user) } : state.session,
+        guilds: state.guilds.map((g) => ({ ...g, members: g.members.map(swap) })),
+        dms: state.dms.map((d) => (d.members ? { ...d, members: d.members.map(swap) } : d)),
+        messages: Object.fromEntries(
+          Object.entries(state.messages).map(([cid, list]) => [
+            cid,
+            list.map((m) => (m.author.id === u.id ? { ...m, author: swap(m.author) } : m)),
+          ]),
+        ),
+      };
     }
     case "voice_error":
       return { ...state, notice: ev.message, myVoice: null };
@@ -214,6 +249,20 @@ export function typingUsers(state: State, channelId: number, now: number): numbe
   return Object.entries(t)
     .filter(([uid, exp]) => exp > now && Number(uid) !== me)
     .map(([uid]) => Number(uid));
+}
+
+/** Look a user up in whatever the client already knows (servers, chats, own session). */
+export function findUser(state: State, userId: number): User | undefined {
+  if (state.session?.user.id === userId) return state.session.user;
+  for (const g of state.guilds) {
+    const u = g.members.find((m) => m.id === userId);
+    if (u) return u;
+  }
+  for (const d of state.dms) {
+    const u = d.members?.find((m) => m.id === userId);
+    if (u) return u;
+  }
+  return undefined;
 }
 
 export function userName(state: State, userId: number): string {

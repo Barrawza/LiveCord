@@ -1,6 +1,8 @@
 export interface User {
   id: number;
   username: string;
+  /** Profile photo version (changes whenever the photo changes); null/absent = no photo. */
+  avatar?: number | null;
 }
 
 export interface Attachment {
@@ -58,7 +60,9 @@ export type ServerEvent =
   | { t: "guild_member_join"; guild_id: number; user: User }
   | { t: "voice_state"; channel_id: number; users: number[] }
   | { t: "voice_signal"; from: number; data: unknown }
-  | { t: "voice_error"; message: string };
+  | { t: "voice_error"; message: string }
+  | { t: "user_update"; user: User }
+  | { t: "call_ring"; channel_id: number; from: number };
 
 /** Messages the client sends over the WebSocket. */
 export type ClientEvent =

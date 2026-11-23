@@ -20,12 +20,15 @@ import {
 } from "@fluentui/react-components";
 import {
   Add24Regular,
+  Call24Regular,
+  CallEnd24Regular,
   ChatAdd24Regular,
   Chat24Regular,
   NumberSymbol20Regular,
   PersonAdd24Regular,
   Settings24Regular,
   Speaker220Regular,
+  Call16Filled,
 } from "@fluentui/react-icons";
 import { chatTitle, dmPeer } from "../core/format";
 import { findChannel, userName, type State } from "../core/state";
@@ -33,6 +36,8 @@ import type { Channel, Guild } from "../core/types";
 import { store, useAppState } from "../hooks";
 import { ChatView } from "./ChatView";
 import { UserAvatar } from "./common";
+import { CallBanner, IncomingCall, UpdateBanner } from "./CallUi";
+import { SettingsDialog } from "./SettingsDialog";
 import { AddChannelDialog, AddServerDialog, InviteDialog, NewChatDialog } from "./Dialogs";
 import { VoiceBar, VoiceChannelView } from "./VoicePanel";
 
@@ -48,8 +53,24 @@ const useStyles = makeStyles({
     padding: "10px 0",
     overflowY: "auto",
   },
-  railBtn: { position: "relative", width: "44px", height: "44px", minWidth: "44px", padding: 0, borderRadius: tokens.borderRadiusXLarge },
-  railActive: { backgroundColor: tokens.colorBrandBackground, color: tokens.colorNeutralForegroundOnBrand, ":hover": { backgroundColor: tokens.colorBrandBackgroundHover } },
+  railBtn: {
+    position: "relative",
+    width: "46px",
+    height: "46px",
+    minWidth: "46px",
+    padding: 0,
+    borderRadius: "50%",
+    transitionProperty: "border-radius, background-color, transform",
+    transitionDuration: "160ms",
+    ":hover": { borderRadius: "16px", transform: "translateY(-1px)" },
+  },
+  railActive: {
+    borderRadius: "16px",
+    backgroundImage: "linear-gradient(135deg, #7c70ee, #5b64e4)",
+    color: "#fff",
+    boxShadow: "0 6px 16px rgba(124,112,238,0.45)",
+    ":hover": { backgroundImage: "linear-gradient(135deg, #8d82f6, #6a5ee0)" },
+  },
   railBadge: { position: "absolute", right: "-2px", bottom: "-2px" },
   sidebar: { width: "248px", flexShrink: 0, display: "flex", flexDirection: "column", minHeight: 0 },
   sidebarHeader: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 12px 10px 16px", minHeight: "52px" },
@@ -71,7 +92,7 @@ const useStyles = makeStyles({
     ":hover": { backgroundColor: tokens.colorSubtleBackgroundHover },
     ":focus-visible": { outline: `2px solid ${tokens.colorStrokeFocus2}` },
   },
-  chanActive: { backgroundColor: tokens.colorSubtleBackgroundSelected, color: tokens.colorNeutralForeground1, fontWeight: tokens.fontWeightSemibold },
+  chanActive: { backgroundColor: tokens.colorBrandBackground2, boxShadow: `inset 3px 0 0 ${tokens.colorBrandBackground}`, color: tokens.colorNeutralForeground1, fontWeight: tokens.fontWeightSemibold },
   chanName: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   voiceUser: { display: "flex", alignItems: "center", gap: "6px", padding: "2px 8px 2px 30px", color: tokens.colorNeutralForeground3 },
   account: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 10px", borderTop: `1px solid ${tokens.colorNeutralStroke2}` },
@@ -81,7 +102,8 @@ const useStyles = makeStyles({
     display: "flex",
     flexDirection: "column",
     backgroundColor: tokens.colorNeutralBackground1,
-    borderTopLeftRadius: tokens.borderRadiusXLarge,
+    borderTopLeftRadius: "18px",
+    boxShadow: tokens.shadow16,
     border: `1px solid ${tokens.colorNeutralStroke2}`,
     borderRight: "none",
     borderBottom: "none",
@@ -170,7 +192,7 @@ function GuildSidebar({ guild, onAddChannel, onInvite }: { guild: Guild; onAddCh
             </button>
             {(state.voice[c.id] ?? []).map((uid) => (
               <div className={s.voiceUser} key={uid} data-testid="voice-user">
-                <UserAvatar name={userName(state, uid)} size={24} />
+                <UserAvatar userId={uid} name={userName(state, uid)} size={24} />
                 <Caption1 truncate wrap={false}>{userName(state, uid)}</Caption1>
               </div>
             ))}
@@ -203,8 +225,9 @@ function DmSidebar({ onNewChat }: { onNewChat: () => void }) {
           const title = chatTitle(c, me);
           return (
             <button key={c.id} className={mergeClasses(s.chan, selected === c.id && s.chanActive)} onClick={() => void store.selectChannel({ kind: "dm", channelId: c.id })} aria-current={selected === c.id ? "page" : undefined}>
-              <UserAvatar name={title} online={peer ? (state.online[peer.id] ?? false) : undefined} size={28} />
+              <UserAvatar userId={peer?.id} name={title} online={peer ? (state.online[peer.id] ?? false) : undefined} size={28} />
               <span className={s.chanName}>{title}</span>
+              {(state.voice[c.id]?.length ?? 0) > 0 && <Call16Filled style={{ color: tokens.colorPaletteGreenForeground1 }} aria-label="Call in progress" />}
               {c.kind === "group" && <Caption1>{c.members?.length}</Caption1>}
               {state.unread[c.id] ? <Badge size="small" color="danger">{state.unread[c.id]}</Badge> : null}
             </button>
@@ -222,6 +245,7 @@ export function Shell() {
   const [addChannel, setAddChannel] = useState(false);
   const [invite, setInvite] = useState(false);
   const [newChat, setNewChat] = useState(false);
+  const [settings, setSettings] = useState(false);
 
   const me = state.session?.user;
   const sel = state.selection;
@@ -276,17 +300,18 @@ export function Shell() {
         )}
         <VoiceBar />
         <div className={s.account}>
-          {me && <UserAvatar name={me.username} online={state.connection === "open"} />}
-          <div style={{ flex: 1, minWidth: 0 }}>
+          {me && <UserAvatar userId={me.id} name={me.username} online={state.connection === "open"} />}
+          <div style={{ flex: 1, minWidth: 0, cursor: "pointer" }} onClick={() => setSettings(true)} title="Open settings">
             <Text weight="semibold" block truncate wrap={false}>{me?.username}</Text>
             <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>{state.connection === "open" ? "Connected" : "Offline"}</Caption1>
           </div>
           <Menu>
             <MenuTrigger disableButtonEnhancement>
-              <Button appearance="subtle" icon={<Settings24Regular />} aria-label="Account menu" />
+              <Button appearance="subtle" icon={<Settings24Regular />} aria-label="Settings and account" />
             </MenuTrigger>
             <MenuPopover>
               <MenuList>
+                <MenuItem onClick={() => setSettings(true)}>Settings</MenuItem>
                 <MenuItem onClick={() => void store.logout()}>Sign out</MenuItem>
               </MenuList>
             </MenuPopover>
@@ -295,6 +320,7 @@ export function Shell() {
       </aside>
 
       <main className={s.main}>
+        <UpdateBanner />
         {state.connection === "reconnecting" && <div className={s.banner} role="status">Connection lost. Reconnecting…</div>}
         {state.notice && (
           <div className={s.notice} role="alert">
@@ -303,8 +329,20 @@ export function Shell() {
           </div>
         )}
         <div className={s.topbar}>
-          <Subtitle2 as="h1" truncate wrap={false} style={{ margin: 0 }}>{title || "Discord Lite"}</Subtitle2>
+          <Subtitle2 as="h1" truncate wrap={false} style={{ margin: 0, flex: 1 }}>{title || "Discord Lite"}</Subtitle2>
+          {channel && (channel.kind === "dm" || channel.kind === "group") && (
+            state.myVoice?.channelId === channel.id ? (
+              <Tooltip content="Leave call" relationship="label">
+                <Button appearance="subtle" icon={<CallEnd24Regular />} onClick={() => store.leaveVoice()} aria-label="Leave call" />
+              </Tooltip>
+            ) : (
+              <Tooltip content={(state.voice[channel.id]?.length ?? 0) > 0 ? "Join call" : "Start a call"} relationship="label">
+                <Button appearance="subtle" icon={<Call24Regular />} onClick={() => void store.callChannel(channel.id)} aria-label={(state.voice[channel.id]?.length ?? 0) > 0 ? "Join call" : "Start a call"} />
+              </Tooltip>
+            )
+          )}
         </div>
+        {channel && (channel.kind === "dm" || channel.kind === "group") && <CallBanner channelId={channel.id} />}
         <div className={s.body}>
           {content}
           {guild && (
@@ -316,7 +354,7 @@ export function Shell() {
                 .sort((a, b) => Number(state.online[b.id] ?? false) - Number(state.online[a.id] ?? false) || a.username.localeCompare(b.username))
                 .map((m) => (
                   <div className={s.member} key={m.id}>
-                    <UserAvatar name={m.username} online={m.id === me?.id ? state.connection === "open" : (state.online[m.id] ?? false)} />
+                    <UserAvatar userId={m.id} name={m.username} online={m.id === me?.id ? state.connection === "open" : (state.online[m.id] ?? false)} />
                     <Text truncate wrap={false}>{m.username}</Text>
                   </div>
                 ))}
@@ -329,6 +367,8 @@ export function Shell() {
       {guild && <AddChannelDialog open={addChannel} guildId={guild.id} onClose={() => setAddChannel(false)} />}
       {guild && <InviteDialog open={invite} guildId={guild.id} onClose={() => setInvite(false)} />}
       <NewChatDialog open={newChat} onClose={() => setNewChat(false)} />
+      <SettingsDialog open={settings} onClose={() => setSettings(false)} />
+      <IncomingCall />
     </div>
   );
 }

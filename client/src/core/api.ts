@@ -63,6 +63,11 @@ export async function authenticate(
   return { baseUrl, token: data.token, user: data.user };
 }
 
+export interface ServerConfig {
+  giphy_key: string | null;
+  server_version: string;
+}
+
 export class Api {
   constructor(
     public readonly baseUrl: string,
@@ -83,6 +88,22 @@ export class Api {
 
   me = () => this.req<User>("GET", "/api/me");
   logout = () => this.req<{ ok: boolean }>("POST", "/api/logout");
+  config = () => this.req<ServerConfig>("GET", "/api/config");
+  deleteAvatar = () => this.req<User>("DELETE", "/api/me/avatar");
+  async setAvatar(photo: Blob): Promise<User> {
+    const form = new FormData();
+    form.append("file", photo, "avatar");
+    const resp = await send(`${this.baseUrl}/api/me/avatar`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${this.token}` },
+      body: form,
+    });
+    return parse<User>(resp);
+  }
+  /** <img>-friendly URL of a user's photo; `version` busts the cache when the photo changes. */
+  avatarUrl(userId: number, version: number): string {
+    return `${this.baseUrl}/api/users/${userId}/avatar?v=${version}&token=${encodeURIComponent(this.token)}`;
+  }
   searchUsers = (q: string) => this.req<User[]>("GET", `/api/users/search?q=${encodeURIComponent(q)}`);
 
   guilds = () => this.req<GuildSummary[]>("GET", "/api/guilds");

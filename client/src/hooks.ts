@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Store } from "./core/store";
 import type { State } from "./core/state";
+import type { AudioSettings } from "./core/audio";
 
 function safeStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
   try {
@@ -16,6 +17,10 @@ export const store = new Store({ storage: safeStorage() });
 
 export function useAppState(): State {
   return useSyncExternalStore(store.subscribe, store.getState);
+}
+
+export function useAudioSettings(): AudioSettings {
+  return useSyncExternalStore(store.subscribeAudio, store.getAudio);
 }
 
 /** Re-renders on an interval so time-based UI (typing indicators) can expire. */

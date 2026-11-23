@@ -1,0 +1,332 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Body1,
+  Button,
+  Caption1,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
+  Field,
+  MessageBar,
+  MessageBarBody,
+  ProgressBar,
+  Select,
+  Slider,
+  Spinner,
+  Subtitle2,
+  Switch,
+  Tab,
+  TabList,
+  makeStyles,
+  tokens,
+} from "@fluentui/react-components";
+import { GATE_MAX_DB, GATE_MIN_DB, openMic, type AudioSettings, type MicHandle } from "../core/audio";
+import { avatarFromFile } from "../core/image";
+import { errorText } from "../core/store";
+import { appVersion, checkForUpdate, installUpdate, isDesktop, type UpdateInfo } from "../core/updater";
+import { store, useAppState, useAudioSettings } from "../hooks";
+import { UserAvatar } from "./common";
+
+const useStyles = makeStyles({
+  surface: { width: "min(560px, 94vw)" },
+  panel: { display: "flex", flexDirection: "column", gap: "14px", paddingTop: "12px", minHeight: "320px" },
+  profile: { display: "flex", alignItems: "center", gap: "16px" },
+  row: { display: "flex", gap: "8px", flexWrap: "wrap" },
+  meter: { display: "flex", flexDirection: "column", gap: "4px" },
+});
+
+function Profile() {
+  const s = useStyles();
+  const state = useAppState();
+  const me = state.session?.user;
+  const file = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  if (!me) return null;
+
+  const pick = async (f: File | undefined) => {
+    if (!f) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      await store.setAvatar(await avatarFromFile(f));
+      setMsg({ ok: true, text: "Profile photo updated." });
+    } catch (e) {
+      setMsg({ ok: false, text: errorText(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await store.removeAvatar();
+      setMsg({ ok: true, text: "Profile photo removed." });
+    } catch (e) {
+      setMsg({ ok: false, text: errorText(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={s.panel}>
+      <div className={s.profile}>
+        <UserAvatar userId={me.id} name={me.username} size={96} />
+        <div>
+          <Subtitle2 block>{me.username}</Subtitle2>
+          <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>Your photo is cropped to a square and shown next to your messages.</Caption1>
+        </div>
+      </div>
+      <div className={s.row}>
+        <input
+          ref={file}
+          type="file"
+          hidden
+          accept="image/png,image/jpeg,image/gif,image/webp"
+          data-testid="avatar-input"
+          onChange={(e) => {
+            void pick(e.target.files?.[0]);
+            e.target.value = "";
+          }}
+        />
+        <Button appearance="primary" disabled={busy} onClick={() => file.current?.click()}>
+          {busy ? <Spinner size="tiny" /> : "Upload photo"}
+        </Button>
+        {me.avatar ? (
+          <Button disabled={busy} onClick={() => void remove()}>
+            Remove photo
+          </Button>
+        ) : null}
+      </div>
+      {msg && (
+        <MessageBar intent={msg.ok ? "success" : "error"}>
+          <MessageBarBody>{msg.text}</MessageBarBody>
+        </MessageBar>
+      )}
+    </div>
+  );
+}
+
+function levelFraction(db: number): number {
+  return Math.min(1, Math.max(0, (db + 70) / 70));
+}
+
+function VoiceSettings() {
+  const s = useStyles();
+  const audio = useAudioSettings();
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [testing, setTesting] = useState(false);
+  const [level, setLevel] = useState(-120);
+  const [open, setOpen] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const mic = useRef<MicHandle | null>(null);
+
+  const set = (patch: Partial<AudioSettings>) => void store.setAudio({ ...audio, ...patch });
+
+  const refreshDevices = async () => {
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      setDevices(all.filter((d) => d.kind === "audioinput" && d.deviceId));
+    } catch {
+      setDevices([]);
+    }
+  };
+
+  useEffect(() => {
+    void refreshDevices();
+    return () => {
+      mic.current?.stop();
+      mic.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!testing) return;
+    const id = setInterval(() => {
+      setLevel(mic.current?.level() ?? -120);
+      setOpen(mic.current?.gateOpen() ?? true);
+    }, 60);
+    return () => clearInterval(id);
+  }, [testing]);
+
+  // keep a running test in step with the switches
+  useEffect(() => {
+    void mic.current?.update(audio);
+  }, [audio]);
+
+  const toggleTest = async () => {
+    setError(null);
+    if (testing) {
+      mic.current?.stop();
+      mic.current = null;
+      setTesting(false);
+      setLevel(-120);
+      return;
+    }
+    try {
+      mic.current = await openMic(audio);
+      setTesting(true);
+      void refreshDevices(); // device names become available once permission is granted
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  return (
+    <div className={s.panel}>
+      <Field label="Microphone" hint="A change applies the next time you join a call.">
+        <Select value={audio.deviceId} onChange={(_, d) => set({ deviceId: d.value })} aria-label="Microphone">
+          <option value="">System default</option>
+          {devices.map((d, i) => (
+            <option key={d.deviceId} value={d.deviceId}>
+              {d.label || `Microphone ${i + 1}`}
+            </option>
+          ))}
+        </Select>
+      </Field>
+      <Switch
+        checked={audio.noiseSuppression}
+        onChange={(_, d) => set({ noiseSuppression: d.checked })}
+        label="Noise suppression"
+      />
+      <Switch checked={audio.echoCancellation} onChange={(_, d) => set({ echoCancellation: d.checked })} label="Echo cancellation (use this without headphones)" />
+      <Switch checked={audio.autoGainControl} onChange={(_, d) => set({ autoGainControl: d.checked })} label="Automatic volume" />
+      <Switch
+        checked={audio.noiseGate}
+        onChange={(_, d) => set({ noiseGate: d.checked })}
+        label="Noise gate (silence the mic while you are not talking)"
+      />
+      <Field label={`Gate sensitivity: ${audio.gateDb} dB`} hint="Move left if your voice gets cut off, right if background noise gets through.">
+        <Slider
+          min={GATE_MIN_DB}
+          max={GATE_MAX_DB}
+          step={1}
+          value={audio.gateDb}
+          disabled={!audio.noiseGate}
+          onChange={(_, d) => set({ gateDb: d.value })}
+          aria-label="Noise gate sensitivity"
+        />
+      </Field>
+      <div className={s.meter}>
+        <div className={s.row}>
+          <Button onClick={() => void toggleTest()}>{testing ? "Stop test" : "Test microphone"}</Button>
+          {testing && <Body1 data-testid="gate-state">{open ? "Sending sound" : "Silenced (below the gate)"}</Body1>}
+        </div>
+        <ProgressBar value={testing ? levelFraction(level) : 0} thickness="large" aria-label="Microphone level" />
+        <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>
+          Speak while testing. The bar shows what other people would hear; you won&apos;t hear yourself.
+        </Caption1>
+      </div>
+      {error && (
+        <MessageBar intent="error">
+          <MessageBarBody>{error}</MessageBarBody>
+        </MessageBar>
+      )}
+    </div>
+  );
+}
+
+function AppSettings() {
+  const s = useStyles();
+  const state = useAppState();
+  const base = state.session?.baseUrl ?? "";
+  const [version, setVersion] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const desktop = isDesktop();
+
+  useEffect(() => {
+    void appVersion().then(setVersion).catch(() => undefined);
+  }, []);
+
+  const check = async () => {
+    setChecking(true);
+    setStatus(null);
+    try {
+      const u = await checkForUpdate(base);
+      setUpdate(u);
+      setStatus(u ? null : "You have the latest version.");
+    } catch (e) {
+      setStatus(`Could not check for updates: ${errorText(e)}`);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const install = async () => {
+    setInstalling(true);
+    try {
+      await installUpdate(base);
+    } catch (e) {
+      setStatus(`Update failed: ${errorText(e)}`);
+      setInstalling(false);
+    }
+  };
+
+  return (
+    <div className={s.panel}>
+      <Body1>Version {version ?? "(browser preview)"}</Body1>
+      <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>Server: {base}</Caption1>
+      {desktop ? (
+        <>
+          <div className={s.row}>
+            <Button disabled={checking || installing} onClick={() => void check()}>
+              {checking ? <Spinner size="tiny" /> : "Check for updates"}
+            </Button>
+            {update && (
+              <Button appearance="primary" disabled={installing} onClick={() => void install()}>
+                {installing ? <Spinner size="tiny" /> : `Install ${update.version} and restart`}
+              </Button>
+            )}
+          </div>
+          {update && (
+            <MessageBar intent="info">
+              <MessageBarBody>
+                Version {update.version} is available (you have {update.current}).{update.notes ? ` ${update.notes}` : ""}
+              </MessageBarBody>
+            </MessageBar>
+          )}
+          {status && <Body1>{status}</Body1>}
+        </>
+      ) : (
+        <Body1>Automatic updates are available in the installed desktop app.</Body1>
+      )}
+    </div>
+  );
+}
+
+export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const s = useStyles();
+  const [tab, setTab] = useState<"profile" | "voice" | "app">("profile");
+  return (
+    <Dialog open={open} onOpenChange={(_, d) => !d.open && onClose()}>
+      <DialogSurface className={s.surface}>
+        <DialogBody>
+          <DialogTitle>Settings</DialogTitle>
+          <DialogContent>
+            <TabList selectedValue={tab} onTabSelect={(_, d) => setTab(d.value as typeof tab)}>
+              <Tab value="profile">Profile</Tab>
+              <Tab value="voice">Voice &amp; audio</Tab>
+              <Tab value="app">App</Tab>
+            </TabList>
+            {tab === "profile" && <Profile />}
+            {tab === "voice" && <VoiceSettings />}
+            {tab === "app" && <AppSettings />}
+          </DialogContent>
+          <DialogActions>
+            <Button appearance="primary" onClick={onClose}>
+              Done
+            </Button>
+          </DialogActions>
+        </DialogBody>
+      </DialogSurface>
+    </Dialog>
+  );
+}

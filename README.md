@@ -54,6 +54,28 @@ The installer is `client\src-tauri\target\release\bundle\nsis\Discord Lite_0.1.0
 First launch: enter the server address (for example `http://192.168.1.10:8080`), create an account, add a server.
 Development mode: `cd client; npm run tauri dev`.
 
+## Where the data is
+The server keeps everything in its data folder (`server\data` when you start it from the `server` folder, or the folder in the `DL_DATA` environment variable):
+- `discord-lite.db` - SQLite database: accounts (passwords stored only as argon2 hashes), servers, channels, messages.
+- `uploads\` - shared files and profile photos (`avatar-<user id>`).
+- `updates\` - installers published for auto-update (see below).
+**Back up this whole folder.** Old databases are upgraded automatically (the profile-photo columns are added on start; nothing is deleted).
+
+## Calls, photos, emoji, GIFs, noise suppression
+- **Calls:** open a DM or group chat and press the phone button. Everyone else in that chat is rung (card + ringtone) and can accept or decline. Server voice channels work as before.
+- **Noise suppression:** Settings > Voice & audio. The browser's built-in noise suppression, echo cancellation and automatic volume (each switchable), plus a **noise gate** that silences the mic when you are not talking (adjustable sensitivity) and a high-pass filter. "Test microphone" shows a live level. This is the WebRTC/WebView2 suppressor, not an AI model: it is good against steady noise (fans, hiss) and the gate handles the rest.
+- **Profile photo:** Settings > Profile > Upload photo (cropped to a square, 256 px; PNG/JPEG/GIF/WebP, max 2 MB). Others see it immediately.
+- **Emoji:** the smiley button in the message box (the emoji database is bundled, no internet needed).
+- **GIFs:** the GIF button. Needs a free Giphy API key set on the **server**: create one at developers.giphy.com, then start the server with it, e.g. in PowerShell `$env:DL_GIPHY_KEY="your_key"; cargo run --release`. Without a key the GIF button says it is not set up. Only Giphy media links are ever shown inline.
+
+## Updating friends' apps
+Installed apps check `https://<your server>/updates/latest.json` at start (and under Settings > App). Updates are **signed**: apps only install installers signed with your private key.
+1. Bump the version: `node client\scripts\bump-version.mjs 0.3.0`
+2. Rebuild: `.\build-windows.ps1` (the first build creates `client\src-tauri\keys\updater.key` and puts its public half into `tauri.conf.json`; **back that key up and never share it**).
+3. Publish: `.\publish-update.ps1 -Notes "What's new"` (copies the installer into `server\data\updates`; no server restart needed).
+4. Friends see an "Update and restart" bar. Updates only work when they connect through an **https://** address (your Cloudflare tunnel is fine; plain http is refused on purpose).
+Friends on 0.1.0 have no updater: they install the 0.2.0 installer once by hand; after that updates are automatic. Windows may show SmartScreen again for each unsigned installer; the signature above protects the update itself, not SmartScreen.
+
 ## Tests
 ```powershell
 cd server; cargo test

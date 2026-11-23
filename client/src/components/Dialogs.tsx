@@ -347,7 +347,7 @@ export function NewChatDialog({ open, onClose }: { open: boolean; onClose: () =>
             className={s.resultRow}
             onClick={() => toggle(u)}
           >
-            <UserAvatar name={u.username} online={state.online[u.id] ?? false} />
+            <UserAvatar userId={u.id} photo={u.avatar ?? null} name={u.username} online={state.online[u.id] ?? false} />
             <span>{u.username}</span>
             {picked.some((x) => x.id === u.id) && <Tag size="extra-small">Selected</Tag>}
           </button>

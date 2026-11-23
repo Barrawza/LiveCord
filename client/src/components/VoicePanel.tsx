@@ -1,5 +1,6 @@
 import { Body1, Button, Caption1, Subtitle2, Text, Tooltip, makeStyles, tokens } from "@fluentui/react-components";
 import { CallEnd24Regular, Mic24Regular, MicOff24Regular, Speaker224Regular } from "@fluentui/react-icons";
+import { chatTitle } from "../core/format";
 import { userName } from "../core/state";
 import { store, useAppState } from "../hooks";
 import { UserAvatar } from "./common";
@@ -36,7 +37,7 @@ export function VoiceChannelView({ channelId, name }: { channelId: number; name:
         <div className={s.roster}>
           {users.map((id) => (
             <div className={s.person} key={id}>
-              <UserAvatar name={userName(state, id)} size={40} />
+              <UserAvatar userId={id} name={userName(state, id)} size={40} speaking />
               <Caption1 style={{ overflowWrap: "anywhere" }}>{userName(state, id)}</Caption1>
             </div>
           ))}
@@ -68,6 +69,8 @@ export function VoiceBar() {
     const c = g.channels.find((c) => c.id === mv.channelId);
     if (c) name = `${c.name} · ${g.name}`;
   }
+  const dm = state.dms.find((d) => d.id === mv.channelId);
+  if (dm) name = `Call with ${chatTitle(dm, state.session?.user.id ?? 0)}`;
   return (
     <div className={s.bar} role="status" aria-label="Voice connected">
       <div className={s.barText}>

@@ -203,6 +203,46 @@ describe("Store against a real server", () => {
     await a.createChannel(guild.id, "random", "text");
     await waitFor(() => b.getState().guilds[0].channels.some((c) => c.name === "random"), "bob sees new channel");
 
+    // --- profile photo: stored on the server, announced live to people who share a chat, removable
+    expect(aState().session!.user.avatar ?? null).toBeNull();
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    await a.setAvatar(new Blob([png], { type: "image/png" }));
+    const version = aState().session!.user.avatar!;
+    expect(version).toBeGreaterThan(0);
+    await waitFor(() => b.getState().guilds[0].members.find((m) => m.id === aliceId)?.avatar === version, "bob sees alice's photo");
+    await waitFor(() => b.getState().messages[general.id]?.every((m) => m.author.id !== aliceId || m.author.avatar === version), "photo shows on old messages too");
+    const photo = await fetch(a.getApi()!.avatarUrl(aliceId, version));
+    expect(photo.status).toBe(200);
+    expect(new Uint8Array(await photo.arrayBuffer())).toEqual(png);
+    await expect(a.setAvatar(new Blob(["<html>nope</html>"], { type: "image/png" }))).rejects.toThrow(/PNG, JPEG, GIF or WebP/);
+    await a.removeAvatar();
+    await waitFor(() => !b.getState().guilds[0].members.find((m) => m.id === aliceId)?.avatar, "bob sees the photo removed");
+
+    // --- calling a DM: the other person is rung, can decline, and the ring stops when the caller leaves
+    await a.callChannel(dm.id);
+    await waitFor(() => aState().myVoice?.channelId === dm.id, "alice is in the DM call");
+    await waitFor(() => b.getState().incomingCall?.channelId === dm.id, "bob is rung");
+    expect(b.getState().incomingCall?.from).toBe(aliceId);
+    b.declineCall();
+    expect(b.getState().incomingCall).toBeNull();
+    a.leaveVoice();
+    await waitFor(() => !aState().voice[dm.id], "DM call ended");
+    await a.callChannel(dm.id);
+    await waitFor(() => b.getState().incomingCall?.channelId === dm.id, "bob is rung again");
+    a.leaveVoice();
+    await waitFor(() => b.getState().incomingCall === null, "ringing stops when the caller hangs up");
+    await a.callChannel(dm.id);
+    await waitFor(() => b.getState().incomingCall?.channelId === dm.id, "third call rings");
+    await b.answerCall();
+    expect(b.getState().myVoice?.channelId).toBe(dm.id);
+    expect(b.getState().incomingCall).toBeNull();
+    await waitFor(() => (aState().voice[dm.id]?.length ?? 0) === 2, "both in the DM call");
+    a.leaveVoice();
+    b.leaveVoice();
+    await waitFor(() => !aState().voice[dm.id], "DM call over");
+    // go back to the channel the next sections expect
+    await b.selectChannel({ kind: "guild", guildId: guild.id, channelId: general.id });
+
     // --- voice: roster + signalling travel through the real server to the voice managers
     await a.joinVoice(voiceCh.id);
     await waitFor(() => aState().myVoice?.channelId === voiceCh.id, "alice in voice");

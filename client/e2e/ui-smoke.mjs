@@ -74,7 +74,7 @@ async function register(page, username) {
 
 async function main() {
   dataDir = mkdtempSync(join(tmpdir(), "dl-ui-"));
-  start(BIN, [], { env: { ...process.env, DL_BIND: `127.0.0.1:${SERVER_PORT}`, DL_DATA: dataDir } });
+  start(BIN, [], { env: { ...process.env, DL_BIND: `127.0.0.1:${SERVER_PORT}`, DL_DATA: dataDir, DL_GIPHY_KEY: "test-key" } });
   start("npx", ["vite", "preview", "--port", String(UI_PORT), "--strictPort", "--host", "127.0.0.1"], {
     cwd: fileURLToPath(new URL("..", import.meta.url)),
     shell: process.platform === "win32",
@@ -97,6 +97,24 @@ async function main() {
         }
       };
     });
+    // Giphy is mocked: the real service is not reachable from tests (and needs a real key).
+    const gifBytes = Buffer.from("R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=", "base64");
+    const entry = (id) => ({
+      id,
+      title: `gif ${id}`,
+      images: {
+        fixed_width_small: { url: `https://media1.giphy.com/media/${id}/100w.gif`, width: "100", height: "100" },
+        downsized_medium: { url: `https://media1.giphy.com/media/${id}/giphy.gif`, width: "200", height: "200" },
+      },
+    });
+    await ctx.route("https://api.giphy.com/**", (route) => {
+      const u = new URL(route.request().url());
+      const body = { data: [entry(u.searchParams.get("q") ? "found1" : "trend1"), entry("second")] };
+      return route.fulfill({ json: body, headers: { "access-control-allow-origin": "*" } });
+    });
+    await ctx.route("https://media*.giphy.com/**", (route) =>
+      route.fulfill({ body: gifBytes, contentType: "image/gif", headers: { "access-control-allow-origin": "*" } }),
+    );
     return ctx.newPage();
   };
   const alice = await mk();
@@ -223,6 +241,129 @@ async function main() {
     await alice.getByRole("log").getByText("private hello", { exact: true }).waitFor({ timeout: 5000 });
   });
 
+  await step("emoji picker inserts an emoji and it reaches the other user", async () => {
+    await alice.getByRole("button", { name: "Emoji" }).click();
+    const picker = alice.locator("emoji-picker");
+    const first = picker.locator(".tabpanel button.emoji").first();
+    await first.waitFor({ timeout: 8000 });
+    await first.click();
+    // the picker reports the click asynchronously (it looks the emoji up in its database first)
+    await alice
+      .waitForFunction(() => /\p{Extended_Pictographic}/u.test(document.querySelector("textarea")?.value ?? ""), null, { timeout: 5000 })
+      .catch(() => {
+        throw new Error("clicking an emoji did not put it in the composer");
+      });
+    const value = await alice.locator("textarea").first().inputValue();
+    const box = alice.getByRole("textbox", { name: "Message bob" });
+    await alice.keyboard.press("Escape");
+    await box.press("Enter");
+    await bob.getByRole("log").getByText(value, { exact: true }).waitFor({ timeout: 5000 });
+  });
+
+  await step("GIF picker shows trending, searches, and a sent GIF renders for the receiver", async () => {
+    await alice.getByRole("button", { name: "GIF", exact: true }).click();
+    const picker = alice.getByTestId("gif-picker");
+    await picker.getByRole("button", { name: /Send GIF: gif trend1/ }).waitFor({ timeout: 8000 });
+    await picker.getByLabel("Search GIFs").fill("cat");
+    await picker.getByRole("button", { name: /Send GIF: gif found1/ }).waitFor({ timeout: 8000 });
+    await picker.getByRole("button", { name: /Send GIF: gif found1/ }).click();
+    const img = bob.getByRole("log").getByRole("img", { name: "GIF" });
+    await img.waitFor({ timeout: 8000 });
+    const ok = await img.evaluate((el) => el.complete && el.naturalWidth === 1 && el.src.startsWith("https://media1.giphy.com/"));
+    if (!ok) throw new Error("GIF did not render");
+    await bob.getByRole("log").getByText(/giphy\.com/).waitFor({ state: "detached", timeout: 1000 }).catch(() => {
+      throw new Error("raw GIF url is shown as text");
+    });
+  });
+
+  await step("profile photo: alice uploads one, bob sees it live next to her messages", async () => {
+    await alice.getByRole("button", { name: "Settings and account" }).click();
+    await alice.getByRole("menuitem", { name: "Settings" }).click();
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    await alice.getByTestId("avatar-input").setInputFiles({ name: "me.png", mimeType: "image/png", buffer: png });
+    await alice.getByText("Profile photo updated.").waitFor({ timeout: 8000 });
+    await alice.getByRole("button", { name: "Remove photo" }).waitFor();
+    await alice.getByRole("button", { name: "Done" }).click();
+    // bob is looking at the DM with alice: her messages there now carry the photo
+    const img = bob.getByRole("log").locator('img[src*="/avatar?"]').first();
+    await img.waitFor({ timeout: 8000 }).catch(async () => {
+      await bob.getByRole("log").getByText("private hello").waitFor(); // make sure a message of alice is on screen
+      throw new Error("bob does not see alice's photo");
+    });
+    const ok = await img.evaluate((el) => el.complete && el.naturalWidth > 0);
+    if (!ok) throw new Error("photo did not load");
+  });
+
+  await step("settings: microphone test shows a live level and the noise gate state", async () => {
+    await alice.getByRole("button", { name: "Settings and account" }).click();
+    await alice.getByRole("menuitem", { name: "Settings" }).click();
+    await alice.getByRole("tab", { name: /Voice/ }).click();
+    await alice.getByRole("switch", { name: "Noise suppression" }).waitFor();
+    await alice.getByRole("switch", { name: /Noise gate/ }).waitFor();
+    await alice.getByRole("button", { name: "Test microphone" }).click();
+    await alice.getByTestId("gate-state").waitFor({ timeout: 8000 });
+    // the fake microphone plays a tone, so the meter must move off zero
+    await alice.waitForFunction(
+      () => Number(document.querySelector('[role="progressbar"][aria-label="Microphone level"]')?.getAttribute("aria-valuenow") ?? 0) > 0,
+      null,
+      { timeout: 8000 },
+    ).catch(() => {
+      throw new Error("microphone level meter never moved");
+    });
+    // switching noise suppression off persists across reloads
+    await alice.getByRole("switch", { name: "Noise suppression" }).click();
+    await alice.getByRole("button", { name: "Stop test" }).click();
+    await alice.getByRole("button", { name: "Done" }).click();
+    const saved = await alice.evaluate(() => JSON.parse(localStorage.getItem("discordlite.audio") ?? "{}"));
+    if (saved.noiseSuppression !== false) throw new Error(`setting not saved: ${JSON.stringify(saved)}`);
+  });
+
+  await step("direct call: bob rings alice, she accepts, audio flows, either side can hang up", async () => {
+    await bob.getByRole("button", { name: "Start a call" }).click();
+    await bob.getByRole("status", { name: "Voice connected" }).waitFor({ timeout: 8000 });
+    await alice.getByTestId("incoming-call").waitFor({ timeout: 8000 });
+    await alice.getByTestId("incoming-call").getByText("bob").waitFor();
+    await alice.getByRole("button", { name: "Accept call" }).click();
+    await alice.getByRole("status", { name: "Voice connected" }).waitFor({ timeout: 8000 });
+    await alice.getByTestId("incoming-call").waitFor({ state: "detached", timeout: 3000 });
+    for (const p of [alice, bob]) await p.getByTestId("call-banner").getByText("You are in this call").waitFor({ timeout: 5000 });
+    for (const [who, p] of [["alice", alice], ["bob", bob]]) {
+      await p.waitForFunction(
+        async () => {
+          for (const pc of window.__pcs) {
+            if (pc.connectionState !== "connected") continue;
+            const stats = await pc.getStats();
+            for (const r of stats.values()) if (r.type === "inbound-rtp" && r.kind === "audio" && r.bytesReceived > 1000) return true;
+          }
+          return false;
+        },
+        null,
+        { timeout: 20000, polling: 500 },
+      ).catch(() => {
+        throw new Error(`${who} never received call audio`);
+      });
+    }
+    await bob.getByRole("button", { name: "Leave call" }).first().click();
+    await bob.getByRole("status", { name: "Voice connected" }).waitFor({ state: "detached", timeout: 5000 });
+    await alice.getByRole("button", { name: "Leave voice channel" }).click();
+    await alice.getByRole("status", { name: "Voice connected" }).waitFor({ state: "detached", timeout: 5000 });
+  });
+
+  await step("a declined call stops ringing and an unanswered one stops when the caller hangs up", async () => {
+    await bob.getByRole("button", { name: "Start a call" }).click();
+    await alice.getByTestId("incoming-call").waitFor({ timeout: 8000 });
+    await alice.getByRole("button", { name: "Decline call" }).click();
+    await alice.getByTestId("incoming-call").waitFor({ state: "detached", timeout: 3000 });
+    await bob.getByRole("button", { name: "Leave call" }).first().click();
+    await bob.getByRole("button", { name: "Start a call" }).click();
+    await alice.getByTestId("incoming-call").waitFor({ timeout: 8000 });
+    await bob.getByRole("button", { name: "Leave call" }).first().click();
+    await alice.getByTestId("incoming-call").waitFor({ state: "detached", timeout: 5000 });
+  });
+
   await step("voice: both join, see each other, audio actually flows over WebRTC", async () => {
     await alice.getByRole("button", { name: /Team/ }).click(); // back to the server
     await bob.getByRole("button", { name: /Team/ }).click();
@@ -303,7 +444,7 @@ async function main() {
   });
 
   await step("sign out returns to the login screen and the token stops working", async () => {
-    await bob.getByRole("button", { name: "Account menu" }).click();
+    await bob.getByRole("button", { name: "Settings and account" }).click();
     await bob.getByRole("menuitem", { name: "Sign out" }).click();
     await bob.getByRole("button", { name: "Sign in" }).waitFor({ timeout: 5000 });
     await bob.reload();

@@ -770,9 +770,18 @@ async fn config() -> Json<Value> {
     Json(json!({ "giphy_key": key, "server_version": env!("CARGO_PKG_VERSION") }))
 }
 
+#[derive(Deserialize)]
+struct UpdateQuery {
+    base: Option<String>,
+}
+
 /// Serves files from `<data>/updates` (latest.json, installers, signatures) without login,
 /// because the desktop updater downloads them before anyone is signed in.
-async fn update_file(State(st): State<AppState>, Path(file): Path<String>) -> Res<Response> {
+async fn update_file(
+    State(st): State<AppState>,
+    Path(file): Path<String>,
+    Query(q): Query<UpdateQuery>,
+) -> Res<Response> {
     let ok = !file.is_empty()
         && file.len() <= 128
         && !file.starts_with('.')
@@ -787,9 +796,24 @@ async fn update_file(State(st): State<AppState>, Path(file): Path<String>) -> Re
         .parent()
         .map(|p| p.join("updates"))
         .ok_or(AppError::NotFound)?;
-    let bytes = tokio::fs::read(dir.join(&file))
+    let mut bytes = tokio::fs::read(dir.join(&file))
         .await
         .map_err(|_| AppError::NotFound)?;
+    // latest.json is written with `__BASE__` where the server's public address belongs; the client
+    // tells us the address it used, so the links stay correct when the address changes. The
+    // download itself is verified against the signing key built into the app, so a wrong
+    // address can at worst make an update fail, never install something unsigned.
+    if file == "latest.json"
+        && let Some(base) = q.base.as_deref().map(|b| b.trim().trim_end_matches('/'))
+        && (base.starts_with("https://") || base.starts_with("http://"))
+        && !base
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        bytes = String::from_utf8_lossy(&bytes)
+            .replace("__BASE__", base)
+            .into_bytes();
+    }
     let ctype = if file.ends_with(".json") {
         "application/json"
     } else if file.ends_with(".sig") {

@@ -20,13 +20,25 @@ import { store } from "../hooks";
 
 const useStyles = makeStyles({
   root: { height: "100%", display: "grid", placeItems: "center", padding: "16px" },
+  logo: {
+    width: "40px",
+    height: "40px",
+    borderRadius: "12px",
+    display: "grid",
+    placeItems: "center",
+    color: "#fff",
+    backgroundImage: "linear-gradient(135deg, #7c70ee, #2bb7d9)",
+    boxShadow: "0 6px 18px rgba(124,112,238,0.45)",
+  },
   card: {
     width: "min(400px, 100%)",
     padding: "28px",
     display: "flex",
     flexDirection: "column",
     gap: "16px",
-    borderRadius: tokens.borderRadiusXLarge,
+    borderRadius: "20px",
+    backgroundColor: "color-mix(in srgb, var(--colorNeutralBackground1) 78%, transparent)",
+    boxShadow: tokens.shadow64,
   },
   brand: { display: "flex", alignItems: "center", gap: "10px" },
   form: { display: "flex", flexDirection: "column", gap: "12px" },
@@ -63,10 +75,12 @@ export function Login() {
   };
 
   return (
-    <div className={s.root}>
-      <Card className={s.card}>
+    <div className={`${s.root} login-bg`}>
+      <Card className={`${s.card} login-card`}>
         <div className={s.brand}>
-          <ChatMultiple24Regular />
+          <span className={s.logo}>
+            <ChatMultiple24Regular />
+          </span>
           <Subtitle1>Discord Lite</Subtitle1>
         </div>
         <TabList selectedValue={mode} onTabSelect={(_, d) => setMode(d.value as "login" | "register")}>

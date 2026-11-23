@@ -5,3 +5,5 @@ data/
 *.db
 *.db-wal
 *.db-shm
+# update-signing PRIVATE key: never commit or share it
+client/src-tauri/keys/

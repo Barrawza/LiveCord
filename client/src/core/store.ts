@@ -1,4 +1,5 @@
-import { Api, ApiError, authenticate, normalizeServerUrl, wsUrl } from "./api";
+import { Api, ApiError, authenticate, normalizeServerUrl, wsUrl, type ServerConfig } from "./api";
+import { type AudioSettings, loadAudioSettings, saveAudioSettings } from "./audio";
 import { ChatSocket } from "./connection";
 import {
   type Action,
@@ -35,8 +36,73 @@ export class Store {
   private voice: VoiceLike | null = null;
   private lastTyping: { channelId: number; at: number } | null = null;
   private wasOpen = false;
+  private audio: AudioSettings;
+  private audioListeners = new Set<() => void>();
+  private cfg: Promise<ServerConfig> | null = null;
 
-  constructor(private readonly deps: StoreDeps = {}) {}
+  constructor(private readonly deps: StoreDeps = {}) {
+    this.audio = loadAudioSettings(deps.storage);
+  }
+
+  // ---------- microphone settings ----------
+
+  getAudio = (): AudioSettings => this.audio;
+
+  subscribeAudio = (fn: () => void): (() => void) => {
+    this.audioListeners.add(fn);
+    return () => this.audioListeners.delete(fn);
+  };
+
+  /** Save new microphone settings and apply them to a call that is already running. */
+  async setAudio(next: AudioSettings): Promise<void> {
+    this.audio = next;
+    saveAudioSettings(this.deps.storage, next);
+    this.audioListeners.forEach((l) => l());
+    await this.voice?.updateAudio?.(next);
+  }
+
+  /** Server settings (GIF key); fetched once per session. */
+  serverConfig(): Promise<ServerConfig> {
+    if (!this.cfg) {
+      const api = this.requireApi();
+      this.cfg = api.config().catch((e) => {
+        this.cfg = null;
+        throw e;
+      });
+    }
+    return this.cfg;
+  }
+
+  // ---------- profile ----------
+
+  async setAvatar(photo: Blob): Promise<void> {
+    const user = await this.requireApi().setAvatar(photo);
+    this.dispatch({ type: "event", event: { t: "user_update", user }, now: this.now() });
+  }
+
+  async removeAvatar(): Promise<void> {
+    const user = await this.requireApi().deleteAvatar();
+    this.dispatch({ type: "event", event: { t: "user_update", user }, now: this.now() });
+  }
+
+  // ---------- calls ----------
+
+  /** Start (or join) the call of a DM / group chat. */
+  async callChannel(channelId: number): Promise<void> {
+    await this.joinVoice(channelId);
+  }
+
+  async answerCall(): Promise<void> {
+    const call = this.state.incomingCall;
+    if (!call) return;
+    this.dispatch({ type: "dismiss_call" });
+    await this.selectChannel({ kind: "dm", channelId: call.channelId });
+    await this.joinVoice(call.channelId);
+  }
+
+  declineCall(): void {
+    this.dispatch({ type: "dismiss_call" });
+  }
 
   getState = (): State => this.state;
 
@@ -104,6 +170,7 @@ export class Store {
     this.voice?.dispose();
     this.voice = null;
     this.wasOpen = false;
+    this.cfg = null;
   }
 
   async logout(): Promise<void> {
@@ -265,6 +332,7 @@ export class Store {
       myId: session.user.id,
       send: (ev) => void this.socket?.send(ev),
       onError: (m) => this.setNotice(m),
+      audio: () => this.audio,
     });
     this.voice = voice;
     try {

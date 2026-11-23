@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8d82f6"/>
+      <stop offset="0.55" stop-color="#5b64e4"/>
+      <stop offset="1" stop-color="#2bb7d9"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e3e6f6"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#1c1659" flood-opacity="0.35"/>
+    </filter>
+    <filter id="shadow2" x="-20%" y="-150%" width="140%" height="400%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#1c1659" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+  <!-- left remote: an "eye" -->
+  <g transform="rotate(-12 352 390)" filter="url(#shadow)">
+    <rect x="272" y="150" width="160" height="480" rx="80" fill="url(#body)"/>
+    <circle cx="352" cy="262" r="46" fill="#5b64e4"/>
+    <circle cx="352" cy="262" r="46" fill="none" stroke="#c9ccf2" stroke-width="6"/>
+    <circle cx="352" cy="262" r="17" fill="#ffffff" opacity="0.85"/>
+    <rect x="316" y="380" width="72" height="26" rx="13" fill="#c9ccf2"/>
+    <rect x="316" y="430" width="72" height="26" rx="13" fill="#c9ccf2"/>
+    <circle cx="352" cy="540" r="20" fill="#c9ccf2"/>
+  </g>
+  <!-- right remote: the other "eye" -->
+  <g transform="rotate(12 672 390)" filter="url(#shadow)">
+    <rect x="592" y="150" width="160" height="480" rx="80" fill="url(#body)"/>
+    <circle cx="672" cy="262" r="46" fill="#5b64e4"/>
+    <circle cx="672" cy="262" r="46" fill="none" stroke="#c9ccf2" stroke-width="6"/>
+    <circle cx="672" cy="262" r="17" fill="#ffffff" opacity="0.85"/>
+    <rect x="636" y="380" width="72" height="26" rx="13" fill="#c9ccf2"/>
+    <rect x="636" y="430" width="72" height="26" rx="13" fill="#c9ccf2"/>
+    <circle cx="672" cy="540" r="20" fill="#c9ccf2"/>
+  </g>
+  <!-- smile -->
+  <path d="M300 722 Q512 892 724 722" fill="none" stroke="#ffffff" stroke-width="52" stroke-linecap="round" filter="url(#shadow2)"/>
+</svg>

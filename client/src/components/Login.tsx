@@ -14,22 +14,12 @@ import {
   makeStyles,
   tokens,
 } from "@fluentui/react-components";
-import { ChatMultiple24Regular } from "@fluentui/react-icons";
 import { useAsyncAction } from "../hooks";
 import { store } from "../hooks";
 
 const useStyles = makeStyles({
   root: { height: "100%", display: "grid", placeItems: "center", padding: "16px" },
-  logo: {
-    width: "40px",
-    height: "40px",
-    borderRadius: "12px",
-    display: "grid",
-    placeItems: "center",
-    color: "#fff",
-    backgroundImage: "linear-gradient(135deg, #7c70ee, #2bb7d9)",
-    boxShadow: "0 6px 18px rgba(124,112,238,0.45)",
-  },
+  logo: { width: "44px", height: "44px", borderRadius: "12px", boxShadow: "0 6px 18px rgba(124,112,238,0.45)" },
   card: {
     width: "min(400px, 100%)",
     padding: "28px",
@@ -78,9 +68,7 @@ export function Login() {
     <div className={`${s.root} login-bg`}>
       <Card className={`${s.card} login-card`}>
         <div className={s.brand}>
-          <span className={s.logo}>
-            <ChatMultiple24Regular />
-          </span>
+          <img className={s.logo} src="/icon.svg" alt="" aria-hidden="true" />
           <Subtitle1>Discord Lite</Subtitle1>
         </div>
         <TabList selectedValue={mode} onTabSelect={(_, d) => setMode(d.value as "login" | "register")}>

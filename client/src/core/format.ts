@@ -1,12 +1,31 @@
 import type { Channel, Message, User } from "./types";
 
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 250 * 1024 * 1024;
+
+/** Videos may be much bigger than other files. */
+export function uploadLimit(file: { type: string }): number {
+  return file.type.startsWith("video/") ? MAX_VIDEO_BYTES : MAX_UPLOAD_BYTES;
+}
+
+export function isVideo(mime: string): boolean {
+  return mime.startsWith("video/");
+}
+
+/** m:ss, or h:mm:ss for calls longer than an hour. */
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = String(total % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
 
 /** Title shown for a DM (the other person) or group chat (its name). */
 export function chatTitle(channel: Channel, meId: number): string {
   if (channel.kind === "dm") {
     const other = channel.members?.find((m) => m.id !== meId);
-    return other?.username ?? "Direct message";
+    return other ? other.nickname?.trim() || other.username : "Direct message";
   }
   return channel.name || "Group chat";
 }

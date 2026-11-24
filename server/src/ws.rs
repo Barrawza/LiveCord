@@ -10,13 +10,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
-use crate::{db, error::AppError, state::AppState};
+use crate::{
+    db,
+    error::AppError,
+    state::{AppState, ConnMeta},
+};
 
 const MAX_VOICE_USERS: usize = 8;
 
 #[derive(Deserialize)]
 pub struct TokenQuery {
     token: Option<String>,
+    /// "mobile" for phone clients, anything else (or nothing) = desktop
+    client: Option<String>,
 }
 
 pub async fn ws_handler(
@@ -29,10 +35,11 @@ pub async fn ws_handler(
         .with_db(move |c| db::user_for_token(c, &token))
         .await?
         .ok_or(AppError::Unauthorized)?;
-    Ok(ws.on_upgrade(move |socket| handle_socket(st, uid, socket)))
+    let mobile = q.client.as_deref() == Some("mobile");
+    Ok(ws.on_upgrade(move |socket| handle_socket(st, uid, mobile, socket)))
 }
 
-async fn handle_socket(st: AppState, uid: i64, socket: WebSocket) {
+async fn handle_socket(st: AppState, uid: i64, mobile: bool, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = unbounded_channel::<Message>();
 
@@ -43,6 +50,14 @@ async fn handle_socket(st: AppState, uid: i64, socket: WebSocket) {
         let entry = h.conns.entry(uid).or_default();
         let first = entry.is_empty();
         entry.push((id, tx.clone()));
+        h.meta.insert(
+            id,
+            ConnMeta {
+                uid,
+                idle: false,
+                mobile,
+            },
+        );
         (id, first)
     };
 
@@ -76,21 +91,21 @@ async fn handle_socket(st: AppState, uid: i64, socket: WebSocket) {
             }
             Value::Object(m)
         };
-        let ready = json!({ "t": "ready", "user": user, "online": online, "voice": voice });
+        let presence: Vec<Value> = online.iter().map(|p| st.presence_json(*p)).collect();
+        let ready = json!({
+            "t": "ready", "user": user, "online": online, "presence": presence, "voice": voice
+        });
         let _ = tx.send(Message::Text(ready.to_string().into()));
-        if first_conn {
-            st.send_to(
-                &peers,
-                &json!({ "t": "presence", "user_id": uid, "online": true }),
-            );
-        }
+        // first window announces "online"; a second one may change idle/mobile
+        let _ = first_conn;
+        st.send_to(&peers, &st.presence_json(uid));
     }
 
     while let Some(Ok(msg)) = stream.next().await {
         match msg {
             Message::Text(t) => {
                 if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
-                    handle_client_event(&st, uid, v).await;
+                    handle_client_event(&st, uid, conn_id, &tx, v).await;
                 }
             }
             Message::Close(_) => break,
@@ -102,29 +117,79 @@ async fn handle_socket(st: AppState, uid: i64, socket: WebSocket) {
     let last = {
         let mut h = st.hub.lock().unwrap_or_else(|e| e.into_inner());
         let mut now_empty = false;
+        h.meta.remove(&conn_id);
         if let Some(v) = h.conns.get_mut(&uid) {
             v.retain(|(id, _)| *id != conn_id);
             now_empty = v.is_empty();
         }
         if now_empty {
             h.conns.remove(&uid);
+            h.activity.remove(&uid);
         }
         now_empty
     };
     if last {
         leave_voice(&st, uid).await;
-        if let Ok(peers) = st.with_db(move |c| db::peers(c, uid)).await {
-            st.send_to(
-                &peers,
-                &json!({ "t": "presence", "user_id": uid, "online": false }),
-            );
-        }
+        broadcast_presence(&st, uid).await;
+    } else {
+        // one of several windows closed: idle / mobile may have changed
+        broadcast_presence(&st, uid).await;
     }
     writer.abort();
 }
 
-async fn handle_client_event(st: &AppState, uid: i64, v: Value) {
+async fn broadcast_presence(st: &AppState, uid: i64) {
+    if let Ok(peers) = st.with_db(move |c| db::peers(c, uid)).await {
+        st.send_to(&peers, &st.presence_json(uid));
+    }
+}
+
+async fn handle_client_event(
+    st: &AppState,
+    uid: i64,
+    conn_id: u64,
+    tx: &tokio::sync::mpsc::UnboundedSender<Message>,
+    v: Value,
+) {
     match v["t"].as_str().unwrap_or("") {
+        // round-trip probe for the "ping" display
+        "ping" => {
+            let _ = tx.send(Message::Text(
+                json!({ "t": "pong", "ts": v["ts"] }).to_string().into(),
+            ));
+        }
+        // the app reports when the user has been away / is back
+        "status" => {
+            let idle = v["idle"].as_bool().unwrap_or(false);
+            {
+                let mut h = st.hub.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = h.meta.get_mut(&conn_id) {
+                    m.idle = idle;
+                }
+            }
+            broadcast_presence(st, uid).await;
+        }
+        // the game / activity the user is playing (null clears it)
+        "activity" => {
+            let name = v["name"]
+                .as_str()
+                .map(|n| {
+                    n.trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(64)
+                        .collect::<String>()
+                })
+                .filter(|n| !n.is_empty());
+            {
+                let mut h = st.hub.lock().unwrap_or_else(|e| e.into_inner());
+                match name {
+                    Some(n) => h.activity.insert(uid, n),
+                    None => h.activity.remove(&uid),
+                };
+            }
+            broadcast_presence(st, uid).await;
+        }
         "typing" => {
             if let Some(cid) = v["channel_id"].as_i64() {
                 let members = st
@@ -273,7 +338,10 @@ async fn ring_if_new_call(st: &AppState, cid: i64, caller: i64) {
         .with_db(move |c| {
             Ok(match db::channel_info(c, cid)? {
                 Some((None, kind)) if kind == "dm" || kind == "group" => {
-                    db::channel_member_ids(c, cid)?
+                    let mut ids = db::channel_member_ids(c, cid)?;
+                    // never ring someone who blocked the caller (or was blocked by them)
+                    ids.retain(|u| !db::blocked_either(c, caller, *u).unwrap_or(false));
+                    ids
                 }
                 _ => vec![],
             })

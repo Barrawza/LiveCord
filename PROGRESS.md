@@ -59,3 +59,9 @@ COMPLETE on Linux; REMAINING is Windows-only: run `build-windows.ps1` to compile
 
 ## Next step
 On the Windows PC: `.\build-windows.ps1`, then install the generated `*-setup.exe`, sign in against a running server, and test chat/voice/uninstall. Record results here.
+
+## v0.3.0 progress (DONE, verified on Linux only)
+- Server: 20 integration tests + unit test, clippy/fmt clean.
+- Client: tsc, 59 vitest, vite build, ui-smoke 32/32 (two real users: profiles, friends, ignore/block, search, video + drag-drop, themes, password, per-person mute, deafen, speaking ring, screen share with real video frames, greeting).
+- Tauri shell (tray, close-to-tray, autostart, game detection, opener, rename, 0.3.0): cargo check/clippy/test pass on Linux.
+- NOT verified: Windows build/NSIS, tray/autostart/game detection on Windows, getDisplayMedia picker in WebView2, real Giphy, idle/mobile in a real client, emoji issue from the real app.

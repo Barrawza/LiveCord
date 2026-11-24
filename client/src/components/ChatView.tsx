@@ -3,6 +3,13 @@ import {
   Body1,
   Button,
   Caption1,
+  Input,
+  Menu,
+  MenuItem,
+  MenuList,
+  MenuPopover,
+  MenuTrigger,
+  ProgressBar,
   Spinner,
   Popover,
   PopoverSurface,
@@ -15,18 +22,29 @@ import {
   mergeClasses,
   tokens,
 } from "@fluentui/react-components";
-import { ArrowDownload24Regular, Attach24Regular, Dismiss16Regular, EmojiSmileSlight24Regular, Gif24Regular, Send24Filled } from "@fluentui/react-icons";
+import {
+  Add24Regular,
+  ArrowDownload24Regular,
+  Attach24Regular,
+  Dismiss16Regular,
+  EmojiSmileSlight24Regular,
+  Gif24Regular,
+  Image24Regular,
+  Search24Regular,
+  Send24Filled,
+  Video24Regular,
+} from "@fluentui/react-icons";
 import { isGifUrl, type Gif } from "../core/gifs";
-import { MAX_UPLOAD_BYTES, formatSize, formatTime, isImage, startsGroup, typingLabel } from "../core/format";
-import { typingUsers, userName } from "../core/state";
+import { MAX_VIDEO_BYTES, formatSize, formatTime, isImage, isVideo, startsGroup, typingLabel, uploadLimit } from "../core/format";
+import { displayName, typingUsers, userName } from "../core/state";
 import type { Message } from "../core/types";
-import { store, useAppState, useNow } from "../hooks";
+import { openProfile, store, useAppState, useNow } from "../hooks";
 import { UserAvatar } from "./common";
 import { EmojiPicker } from "./EmojiPicker";
 import { GifPicker } from "./GifPicker";
 
 const useStyles = makeStyles({
-  root: { display: "flex", flexDirection: "column", flex: 1, minWidth: 0, minHeight: 0 },
+  root: { display: "flex", flexDirection: "column", flex: 1, minWidth: 0, minHeight: 0, position: "relative" },
   list: { flex: 1, overflowY: "auto", padding: "8px 16px 0" },
   empty: { display: "grid", placeItems: "center", height: "100%", color: tokens.colorNeutralForeground3 },
   row: { display: "flex", gap: "12px", padding: "2px 8px", borderRadius: tokens.borderRadiusMedium, ":hover": { backgroundColor: tokens.colorSubtleBackgroundHover } },
@@ -48,10 +66,27 @@ const useStyles = makeStyles({
     backgroundColor: tokens.colorNeutralBackground3,
   },
   gif: { maxWidth: "min(320px, 100%)", maxHeight: "260px", borderRadius: tokens.borderRadiusLarge, marginTop: "4px", display: "block" },
-  composerWrap: { padding: "8px 16px 4px", display: "flex", flexDirection: "column", gap: "6px" },
+  video: { maxWidth: "min(480px, 100%)", maxHeight: "340px", borderRadius: tokens.borderRadiusLarge, marginTop: "4px", display: "block", backgroundColor: "#000" },
+  toolbar: { display: "flex", justifyContent: "flex-end", padding: "2px 12px 0" },
+  searchPanel: { flex: 1, overflowY: "auto", padding: "8px 16px", display: "flex", flexDirection: "column", gap: "8px" },
+  hit: { padding: "6px 10px", borderRadius: tokens.borderRadiusMedium, backgroundColor: tokens.colorNeutralBackground3 },
+  drop: {
+    position: "absolute",
+    inset: "8px",
+    zIndex: 5,
+    display: "grid",
+    placeItems: "center",
+    borderRadius: tokens.borderRadiusXLarge,
+    border: `3px dashed ${tokens.colorBrandStroke1}`,
+    backgroundColor: tokens.colorNeutralBackground1Hover,
+    pointerEvents: "none",
+    fontSize: tokens.fontSizeBase500,
+  },
+  author: { cursor: "pointer", background: "none", border: "none", padding: 0, font: "inherit", color: "inherit", fontWeight: 600, ":hover": { textDecorationLine: "underline" } },
+  composerWrap: { padding: "8px 16px 12px", display: "flex", flexDirection: "column", gap: "6px", width: "100%", maxWidth: "920px", alignSelf: "center", boxSizing: "border-box" },
   composer: {
     display: "flex",
-    alignItems: "flex-end",
+    alignItems: "center",
     gap: "2px",
     padding: "4px 6px",
     borderRadius: "22px",
@@ -72,6 +107,9 @@ function AttachmentView({ message }: { message: Message }) {
   if (!a) return null;
   const api = store.getApi();
   if (!api) return null;
+  if (isVideo(a.mime)) {
+    return <video className={s.video} src={api.fileUrl(a.id)} controls preload="metadata" aria-label={a.filename} data-testid="video-attachment" />;
+  }
   if (isImage(a.mime) && !failed) {
     return (
       <a href={api.fileUrl(a.id)} target="_blank" rel="noreferrer noopener" title={a.filename}>
@@ -125,6 +163,15 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
   const [sending, setSending] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
+  const [progress, setProgress] = useState<number | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
+  const photoInput = useRef<HTMLInputElement>(null);
+  const videoInput = useRef<HTMLInputElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<Message[] | null>(null);
+  const [searching, setSearching] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [gifOpen, setGifOpen] = useState(false);
   const dark = typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -132,7 +179,23 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
   useEffect(() => {
     setDraft("");
     setFile(null);
+    setSearchOpen(false);
+    setQuery("");
+    setHits(null);
   }, [channelId]);
+
+  const runSearch = async () => {
+    const q = query.trim();
+    if (!q) return;
+    setSearching(true);
+    try {
+      setHits(await store.searchMessages(channelId, q));
+    } catch (e) {
+      store.setNotice(e instanceof Error ? e.message : "Search failed");
+    } finally {
+      setSearching(false);
+    }
+  };
 
   // Keep scroll sensible: jump to bottom on open and on own/near-bottom new messages;
   // preserve position when older history is prepended.
@@ -172,13 +235,15 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
     setSending(true);
     setDraft(""); // clear right away so the input empties as the message appears
     try {
-      await store.sendMessage(channelId, text, attached ?? undefined);
+      setProgress(attached ? 0 : null);
+      await store.sendMessage(channelId, text, attached ?? undefined, attached ? setProgress : undefined);
       setFile(null);
     } catch (e) {
       setDraft((d) => d || text); // give the text back unless the user already started typing again
       store.setNotice(e instanceof Error ? e.message : "Message failed to send");
     } finally {
       setSending(false);
+      setProgress(null);
     }
   };
 
@@ -214,8 +279,9 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
 
   const pickFile = (f: File | undefined) => {
     if (!f) return;
-    if (f.size > MAX_UPLOAD_BYTES) {
-      store.setNotice(`“${f.name}” is ${formatSize(f.size)}. The limit is ${formatSize(MAX_UPLOAD_BYTES)}.`);
+    const limit = uploadLimit(f);
+    if (f.size > limit) {
+      store.setNotice(`“${f.name}” is ${formatSize(f.size)}. The limit is ${formatSize(limit)}${isVideo(f.type) ? "" : " (videos can be up to 250 MB)"}.`);
       return;
     }
     if (f.size === 0) {
@@ -225,11 +291,77 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
     setFile(f);
   };
 
+  const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const onDrop = (e: React.DragEvent) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    const files = Array.from(e.dataTransfer.files);
+    if (files.length > 1) store.setNotice("One file per message: attached the first one.");
+    pickFile(files[0]);
+    textRef.current?.focus();
+  };
+
+  const ignored = state.ignored;
+  const visible = messages?.filter((m) => !ignored.includes(m.author.id));
   const typing = typingLabel(typingUsers(state, channelId, now).map((id) => userName(state, id)));
 
   return (
-    <section className={s.root} aria-label={title}>
-      <div className={s.list} ref={listRef} role="log" aria-live="polite">
+    <section
+      className={s.root}
+      aria-label={title}
+      onDragEnter={(e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        dragDepth.current++;
+        setDragging(true);
+      }}
+      onDragOver={(e) => {
+        if (hasFiles(e)) e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (!hasFiles(e)) return;
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragging(false);
+      }}
+      onDrop={onDrop}
+    >
+      {dragging && (
+        <div className={s.drop} data-testid="drop-overlay">
+          Drop to attach
+        </div>
+      )}
+      <div className={s.toolbar}>
+        <Tooltip content="Search messages" relationship="label">
+          <Button appearance="subtle" size="small" icon={<Search24Regular />} aria-label="Search messages" aria-pressed={searchOpen} onClick={() => setSearchOpen((o) => !o)} />
+        </Tooltip>
+      </div>
+      {searchOpen && (
+        <div className={s.searchPanel} data-testid="search-panel">
+          <Input
+            value={query}
+            autoFocus
+            placeholder="Search this conversation"
+            aria-label="Search text"
+            contentAfter={<Button size="small" appearance="transparent" icon={searching ? <Spinner size="tiny" /> : <Search24Regular />} aria-label="Run search" onClick={() => void runSearch()} />}
+            onChange={(_, d) => setQuery(d.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void runSearch();
+            }}
+          />
+          {hits?.length === 0 && <Caption1>No messages found.</Caption1>}
+          {hits?.map((m) => (
+            <div key={m.id} className={s.hit} data-testid="search-hit">
+              <Caption1>
+                {displayName(m.author)} · {formatTime(m.created_at, now)}
+              </Caption1>
+              <Text block className={s.text}>{m.content}</Text>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className={s.list} ref={listRef} role="log" aria-live="polite" style={searchOpen ? { display: "none" } : undefined}>
         {!loaded && (
           <div className={s.empty}>
             <Spinner label="Loading messages…" />
@@ -250,17 +382,17 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
             </div>
           </div>
         )}
-        {messages?.map((m, i) => {
-          const head = startsGroup(messages[i - 1], m);
+        {visible?.map((m, i) => {
+          const head = startsGroup(visible[i - 1], m);
           return (
             <div key={m.id} className={mergeClasses(s.row, head && s.rowStart, "msg-in")}>
               <div className={s.gutter}>
-                {head ? <UserAvatar userId={m.author.id} name={m.author.username} /> : <span className={s.hoverTime}>{formatTime(m.created_at, now).slice(-5)}</span>}
+                {head ? <UserAvatar userId={m.author.id} name={displayName(m.author)} /> : <span className={s.hoverTime}>{formatTime(m.created_at, now).slice(-5)}</span>}
               </div>
               <div className={s.body}>
                 {head && (
                   <div className={s.header}>
-                    <Text weight="semibold">{m.author.username}</Text>
+                    <button className={s.author} onClick={() => openProfile(m.author.id)} aria-label={`Open profile of ${displayName(m.author)}`}>{displayName(m.author)}</button>
                     <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>{formatTime(m.created_at, now)}</Caption1>
                   </div>
                 )}
@@ -281,6 +413,7 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
         <Caption1>{typing}</Caption1>
       </div>
       <div className={s.composerWrap}>
+        {progress !== null && <ProgressBar value={progress} aria-label="Upload progress" data-testid="upload-progress" />}
         {file && (
           <span className={s.chip}>
             <Attach24Regular />
@@ -294,15 +427,27 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
           <input
             ref={fileInput}
             type="file"
+            data-testid="file-input"
             hidden
             onChange={(e) => {
               pickFile(e.target.files?.[0]);
               e.target.value = "";
             }}
           />
-          <Tooltip content="Attach a file (up to 25 MB)" relationship="label">
-            <Button appearance="subtle" icon={<Attach24Regular />} onClick={() => fileInput.current?.click()} aria-label="Attach a file" />
-          </Tooltip>
+          <input ref={photoInput} type="file" accept="image/*" hidden onChange={(e) => { pickFile(e.target.files?.[0]); e.target.value = ""; }} />
+          <input ref={videoInput} data-testid="video-input" type="file" accept="video/*" hidden onChange={(e) => { pickFile(e.target.files?.[0]); e.target.value = ""; }} />
+          <Menu>
+            <MenuTrigger disableButtonEnhancement>
+              <Button appearance="subtle" icon={<Add24Regular />} aria-label="Attach a file" />
+            </MenuTrigger>
+            <MenuPopover>
+              <MenuList>
+                <MenuItem icon={<Attach24Regular />} onClick={() => fileInput.current?.click()}>Upload a file (up to 25 MB)</MenuItem>
+                <MenuItem icon={<Image24Regular />} onClick={() => photoInput.current?.click()}>Send a photo</MenuItem>
+                <MenuItem icon={<Video24Regular />} onClick={() => videoInput.current?.click()}>Send a video (up to {formatSize(MAX_VIDEO_BYTES)})</MenuItem>
+              </MenuList>
+            </MenuPopover>
+          </Menu>
           <Textarea
             ref={textRef}
             className={s.textarea}
@@ -328,6 +473,12 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
               }
             }}
           />
+          <Tooltip content="Send a photo" relationship="label">
+            <Button appearance="subtle" icon={<Image24Regular />} aria-label="Send a photo" onClick={() => photoInput.current?.click()} />
+          </Tooltip>
+          <Tooltip content="Send a video (up to 250 MB)" relationship="label">
+            <Button appearance="subtle" icon={<Video24Regular />} aria-label="Send a video" onClick={() => videoInput.current?.click()} />
+          </Tooltip>
           <Popover open={emojiOpen} onOpenChange={(_, d) => setEmojiOpen(d.open)} positioning="above-end" trapFocus>
             <PopoverTrigger disableButtonEnhancement>
               <Tooltip content="Emoji" relationship="label">

@@ -3,6 +3,53 @@ export interface User {
   username: string;
   /** Profile photo version (changes whenever the photo changes); null/absent = no photo. */
   avatar?: number | null;
+  /** Optional display name chosen by the user; shown instead of the username. */
+  nickname?: string | null;
+}
+
+export interface PresenceInfo {
+  online: boolean;
+  idle: boolean;
+  mobile: boolean;
+  /** The game / activity the person is playing, if they share it. */
+  activity: string | null;
+}
+
+export type ConnectionKind =
+  | "twitter"
+  | "instagram"
+  | "youtube"
+  | "twitch"
+  | "github"
+  | "tiktok"
+  | "steam"
+  | "reddit"
+  | "discord"
+  | "facebook"
+  | "website";
+
+export interface ProfileConnection {
+  kind: string;
+  value: string;
+}
+
+export type Friendship = "none" | "friends" | "pending_in" | "pending_out";
+
+export interface Profile {
+  user: User;
+  bio: string;
+  connections: ProfileConnection[];
+  mutual_friends: User[];
+  mutual_guilds: { id: number; name: string }[];
+  friendship: Friendship;
+  /** True when the viewer has blocked this person. */
+  blocked: boolean;
+}
+
+export interface Friends {
+  friends: User[];
+  incoming: User[];
+  outgoing: User[];
 }
 
 export interface Attachment {
@@ -51,9 +98,17 @@ export interface Session {
 
 /** Events pushed by the server over the WebSocket. */
 export type ServerEvent =
-  | { t: "ready"; user: User; online: number[]; voice: Record<string, number[]> }
+  | {
+      t: "ready";
+      user: User;
+      online: number[];
+      presence?: { user_id: number; online: boolean; idle?: boolean; mobile?: boolean; activity?: string | null }[];
+      voice: Record<string, number[]>;
+    }
   | { t: "message_create"; message: Message }
-  | { t: "presence"; user_id: number; online: boolean }
+  | { t: "presence"; user_id: number; online: boolean; idle?: boolean; mobile?: boolean; activity?: string | null }
+  | { t: "pong"; ts: number }
+  | { t: "friend_update"; user_id: number; friendship: Friendship }
   | { t: "typing"; channel_id: number; user_id: number }
   | { t: "channel_create"; channel: Channel }
   | { t: "dm_create"; channel: Channel }
@@ -67,6 +122,9 @@ export type ServerEvent =
 /** Messages the client sends over the WebSocket. */
 export type ClientEvent =
   | { t: "typing"; channel_id: number }
+  | { t: "ping"; ts: number }
+  | { t: "status"; idle: boolean }
+  | { t: "activity"; name: string | null }
   | { t: "voice_join"; channel_id: number }
   | { t: "voice_leave" }
   | { t: "voice_signal"; to: number; data: unknown };

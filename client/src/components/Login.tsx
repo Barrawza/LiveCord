@@ -69,14 +69,14 @@ export function Login() {
       <Card className={`${s.card} login-card`}>
         <div className={s.brand}>
           <img className={s.logo} src="/icon.svg" alt="" aria-hidden="true" />
-          <Subtitle1>Discord Lite</Subtitle1>
+          <Subtitle1>LiveCord</Subtitle1>
         </div>
         <TabList selectedValue={mode} onTabSelect={(_, d) => setMode(d.value as "login" | "register")}>
           <Tab value="login">Sign in</Tab>
           <Tab value="register">Create account</Tab>
         </TabList>
         <form className={s.form} onSubmit={submit}>
-          <Field label="Server address" hint="Where your Discord Lite server is running">
+          <Field label="Server address" hint="Where your LiveCord server is running">
             <Input value={server} onChange={(_, d) => setServer(d.value)} placeholder="192.168.1.10:8080" />
           </Field>
           <Field label="Username" hint={mode === "register" ? "3-32 letters, digits, _ or -" : undefined}>

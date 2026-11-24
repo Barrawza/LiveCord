@@ -2,6 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { Store } from "./core/store";
 import type { State } from "./core/state";
 import type { AudioSettings } from "./core/audio";
+import { PrefsStore, type Prefs } from "./core/prefs";
 
 function safeStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
   try {
@@ -14,6 +15,31 @@ function safeStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | nu
 }
 
 export const store = new Store({ storage: safeStorage() });
+export const prefsStore = new PrefsStore(safeStorage());
+
+export function usePrefs(): Prefs {
+  return useSyncExternalStore(prefsStore.subscribe, prefsStore.get);
+}
+
+/** Which person's profile is open (null = none). Any component can open one. */
+const profileUi = {
+  id: null as number | null,
+  fns: new Set<() => void>(),
+  open(id: number | null) {
+    this.id = id;
+    this.fns.forEach((f) => f());
+  },
+};
+export const openProfile = (id: number | null): void => profileUi.open(id);
+export function useProfileTarget(): number | null {
+  return useSyncExternalStore(
+    (f) => {
+      profileUi.fns.add(f);
+      return () => profileUi.fns.delete(f);
+    },
+    () => profileUi.id,
+  );
+}
 
 export function useAppState(): State {
   return useSyncExternalStore(store.subscribe, store.getState);

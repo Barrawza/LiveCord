@@ -11,6 +11,8 @@ export interface AudioSettings {
   gateDb: number;
   /** Chosen microphone ("" = system default). */
   deviceId: string;
+  /** Chosen speakers / headphones for other people's voices ("" = system default). */
+  outputDeviceId: string;
 }
 
 export const defaultAudioSettings: AudioSettings = {
@@ -20,11 +22,13 @@ export const defaultAudioSettings: AudioSettings = {
   noiseGate: true,
   gateDb: -52,
   deviceId: "",
+  outputDeviceId: "",
 };
 
 export const GATE_MIN_DB = -70;
 export const GATE_MAX_DB = -20;
-const KEY = "discordlite.audio";
+const KEY = "livecord.audio";
+const OLD_KEY = "discordlite.audio";
 
 type Store = Pick<Storage, "getItem" | "setItem"> | null | undefined;
 
@@ -40,12 +44,13 @@ export function sanitizeAudioSettings(raw: unknown): AudioSettings {
     noiseGate: bool("noiseGate"),
     gateDb: Math.min(GATE_MAX_DB, Math.max(GATE_MIN_DB, Math.round(db))),
     deviceId: typeof o.deviceId === "string" ? o.deviceId : "",
+    outputDeviceId: typeof o.outputDeviceId === "string" ? o.outputDeviceId : "",
   };
 }
 
 export function loadAudioSettings(storage: Store): AudioSettings {
   try {
-    const raw = storage?.getItem(KEY);
+    const raw = storage?.getItem(KEY) ?? storage?.getItem(OLD_KEY);
     return sanitizeAudioSettings(raw ? JSON.parse(raw) : {});
   } catch {
     return { ...defaultAudioSettings };

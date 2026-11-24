@@ -1,4 +1,4 @@
-import type { Attachment, Channel, Guild, GuildSummary, Message, Session, User } from "./types";
+import type { Attachment, Channel, Friends, Friendship, Guild, GuildSummary, Message, Profile, ProfileConnection, Session, User } from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -24,8 +24,8 @@ export function normalizeServerUrl(input: string): string {
   return s;
 }
 
-export function wsUrl(baseUrl: string, token: string): string {
-  return `${baseUrl.replace(/^http/i, "ws")}/ws?token=${encodeURIComponent(token)}`;
+export function wsUrl(baseUrl: string, token: string, client: "desktop" | "mobile" = "desktop"): string {
+  return `${baseUrl.replace(/^http/i, "ws")}/ws?token=${encodeURIComponent(token)}&client=${client}`;
 }
 
 async function parse<T>(resp: Response): Promise<T> {
@@ -104,6 +104,24 @@ export class Api {
   avatarUrl(userId: number, version: number): string {
     return `${this.baseUrl}/api/users/${userId}/avatar?v=${version}&token=${encodeURIComponent(this.token)}`;
   }
+  profile = (userId: number) => this.req<Profile>("GET", `/api/users/${userId}/profile`);
+  saveProfile = (p: { nickname: string; bio: string; connections: ProfileConnection[] }) =>
+    this.req<User>("PUT", "/api/me/profile", p);
+  changePassword = (current_password: string, new_password: string) =>
+    this.req<{ ok: boolean }>("POST", "/api/me/password", { current_password, new_password });
+
+  friends = () => this.req<Friends>("GET", "/api/friends");
+  requestFriend = (userId: number) => this.req<{ friendship: Friendship }>("POST", "/api/friends", { user_id: userId });
+  acceptFriend = (userId: number) => this.req<{ friendship: Friendship }>("POST", `/api/friends/${userId}/accept`);
+  removeFriend = (userId: number) => this.req<{ friendship: Friendship }>("DELETE", `/api/friends/${userId}`);
+  blocks = () => this.req<number[]>("GET", "/api/blocks");
+  block = (userId: number) => this.req<unknown>("PUT", `/api/blocks/${userId}`, {});
+  unblock = (userId: number) => this.req<unknown>("DELETE", `/api/blocks/${userId}`);
+  report = (userId: number, reason: string, messageId?: number) =>
+    this.req<{ ok: boolean }>("POST", "/api/reports", { user_id: userId, reason, message_id: messageId ?? null });
+  searchMessages = (channelId: number, q: string) =>
+    this.req<Message[]>("GET", `/api/channels/${channelId}/search?q=${encodeURIComponent(q)}`);
+
   searchUsers = (q: string) => this.req<User[]>("GET", `/api/users/search?q=${encodeURIComponent(q)}`);
 
   guilds = () => this.req<GuildSummary[]>("GET", "/api/guilds");
@@ -137,6 +155,38 @@ export class Api {
       body: form,
     });
     return parse<Attachment>(resp);
+  }
+
+  /** Upload with progress (XMLHttpRequest reports it; fetch cannot). Falls back to fetch when XHR is unavailable. */
+  uploadWithProgress(file: File, onProgress: (fraction: number) => void): Promise<Attachment> {
+    if (typeof XMLHttpRequest === "undefined") return this.upload(file);
+    return new Promise<Attachment>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${this.baseUrl}/api/upload`);
+      xhr.setRequestHeader("authorization", `Bearer ${this.token}`);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total);
+      };
+      xhr.onerror = () => reject(new ApiError(0, "Cannot reach the server. Check the address and your connection."));
+      xhr.onload = () => {
+        let body: unknown = null;
+        try {
+          body = JSON.parse(xhr.responseText);
+        } catch {
+          /* not JSON */
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && body) {
+          onProgress(1);
+          resolve(body as Attachment);
+        } else {
+          const msg = (body as { error?: string } | null)?.error;
+          reject(new ApiError(xhr.status, msg ?? (xhr.status === 413 ? "That file is too large." : `Upload failed (${xhr.status})`)));
+        }
+      };
+      const form = new FormData();
+      form.append("file", file, file.name);
+      xhr.send(form);
+    });
   }
 
   /** URL usable in <img src>; carries the token in the query because <img> cannot set headers. */

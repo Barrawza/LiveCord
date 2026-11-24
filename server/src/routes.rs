@@ -17,12 +17,15 @@ use uuid::Uuid;
 use crate::{
     db,
     error::{AppError, Res},
+    social,
     state::AppState,
     ws,
 };
 
 pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_VIDEO_BYTES: usize = 250 * 1024 * 1024;
+const INLINE_VIDEO_MIME: [&str; 2] = ["video/mp4", "video/webm"];
 const SAFE_INLINE_MIME: [&str; 5] = [
     "image/png",
     "image/jpeg",
@@ -32,6 +35,7 @@ const SAFE_INLINE_MIME: [&str; 5] = [
 ];
 
 pub fn router(state: AppState) -> Router {
+    let admin = crate::admin::routes(state.clone());
     Router::new()
         .route("/api/health", get(health))
         .route("/api/register", post(register))
@@ -45,6 +49,25 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 64 * 1024)),
         )
         .route("/api/users/{id}/avatar", get(get_avatar))
+        .route("/api/me/profile", axum::routing::put(social::put_profile))
+        .route("/api/me/password", post(social::change_password))
+        .route("/api/users/{id}/profile", get(social::get_profile))
+        .route(
+            "/api/friends",
+            get(social::list_friends).post(social::request_friend),
+        )
+        .route("/api/friends/{id}/accept", post(social::accept_friend))
+        .route(
+            "/api/friends/{id}",
+            axum::routing::delete(social::remove_friend),
+        )
+        .route("/api/blocks", get(social::list_blocks))
+        .route(
+            "/api/blocks/{id}",
+            axum::routing::put(social::block).delete(social::unblock),
+        )
+        .route("/api/reports", post(social::report))
+        .route("/api/channels/{id}/search", get(social::search_messages))
         .route("/api/config", get(config))
         .route("/updates/{file}", get(update_file))
         .route("/api/users/search", get(search_users))
@@ -60,12 +83,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/upload",
-            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 64 * 1024)),
+            post(upload).layer(DefaultBodyLimit::max(MAX_VIDEO_BYTES + 64 * 1024)),
         )
         .route("/api/files/{id}", get(download))
         .route("/ws", get(ws::ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
+        // the admin page is merged after the CORS layer on purpose: other websites get no access
+        .merge(admin)
 }
 
 // ---------- auth extractor ----------
@@ -127,7 +152,7 @@ fn new_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-async fn hash_password(pw: String) -> Res<String> {
+pub(crate) async fn hash_password(pw: String) -> Res<String> {
     tokio::task::spawn_blocking(move || {
         Argon2::default()
             .hash_password(pw.as_bytes())
@@ -138,7 +163,7 @@ async fn hash_password(pw: String) -> Res<String> {
     .map_err(|_| AppError::Internal("task failed".into()))?
 }
 
-async fn verify_password(pw: String, hash: String) -> bool {
+pub(crate) async fn verify_password(pw: String, hash: String) -> bool {
     tokio::task::spawn_blocking(move || {
         Argon2::default()
             .verify_password(pw.as_bytes(), hash.as_str())
@@ -423,6 +448,9 @@ async fn create_dm(
                     return Err(AppError::BadRequest("unknown user".into()));
                 }
             }
+            if others.len() == 1 && db::blocked_either(c, uid, others[0])? {
+                return Err(AppError::BadRequest("you cannot message this user".into()));
+            }
             if others.len() == 1 {
                 if let Some(existing) = db::find_dm(c, uid, others[0])? {
                     return Ok((db::channel_json(c, existing)?, false, vec![uid, others[0]]));
@@ -523,8 +551,16 @@ async fn post_message(
                     "cannot post messages in a voice channel".into(),
                 ));
             }
+            let members = db::channel_member_ids(c, cid)?;
+            if kind == "dm" {
+                for m in members.iter().filter(|m| **m != uid) {
+                    if db::blocked_either(c, uid, *m)? {
+                        return Err(AppError::BadRequest("you cannot message this user".into()));
+                    }
+                }
+            }
             let msg = db::insert_message(c, cid, uid, &content, attachment)?;
-            Ok((msg, db::channel_member_ids(c, cid)?))
+            Ok((msg, members))
         })
         .await?;
     st.send_to(&members, &json!({ "t": "message_create", "message": msg }));
@@ -554,8 +590,18 @@ fn safe_filename(raw: &str) -> String {
     }
 }
 
+/// Which uploads may be shown inline (images, and mp4/webm video that was checked below).
+fn is_inline_mime(m: &str) -> bool {
+    SAFE_INLINE_MIME.contains(&m) || INLINE_VIDEO_MIME.contains(&m)
+}
+
+fn too_large() -> AppError {
+    AppError::BadRequest("file too large (max 25 MB, videos up to 250 MB)".into())
+}
+
 async fn upload(State(st): State<AppState>, auth: AuthUser, mut mp: Multipart) -> Res<Json<Value>> {
-    let field = loop {
+    use tokio::io::AsyncWriteExt;
+    let mut field = loop {
         match mp
             .next_field()
             .await
@@ -571,25 +617,58 @@ async fn upload(State(st): State<AppState>, auth: AuthUser, mut mp: Multipart) -
         .content_type()
         .unwrap_or("application/octet-stream")
         .to_ascii_lowercase();
-    let mime = if SAFE_INLINE_MIME.contains(&declared.as_str()) {
+    let limit = if declared.starts_with("video/") {
+        MAX_VIDEO_BYTES
+    } else {
+        MAX_UPLOAD_BYTES
+    };
+
+    // Stream to disk: a 250 MB video must never sit in memory.
+    let stored = Uuid::new_v4().simple().to_string();
+    let path = st.upload_dir.join(&stored);
+    let mut file = tokio::fs::File::create(&path).await?;
+    let mut size = 0usize;
+    let mut head: Vec<u8> = Vec::with_capacity(16);
+    let result: Res<()> = async {
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("bad upload: {e}")))?
+        {
+            size += chunk.len();
+            if size > limit {
+                return Err(too_large());
+            }
+            if head.len() < 16 {
+                let take = (16 - head.len()).min(chunk.len());
+                head.extend_from_slice(&chunk[..take]);
+            }
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        Ok(())
+    }
+    .await;
+    drop(file);
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(e);
+    }
+    if size == 0 {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(AppError::BadRequest("empty file".into()));
+    }
+
+    // The declared type is only trusted for inline display after checking the file's own header.
+    let mp4 = declared == "video/mp4" && head.len() >= 8 && &head[4..8] == b"ftyp";
+    let webm = declared == "video/webm" && head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]);
+    let mime = if SAFE_INLINE_MIME.contains(&declared.as_str()) || mp4 || webm {
         declared
     } else {
         "application/octet-stream".to_string()
     };
-    let data = field
-        .bytes()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("bad upload: {e}")))?;
-    if data.is_empty() {
-        return Err(AppError::BadRequest("empty file".into()));
-    }
-    if data.len() > MAX_UPLOAD_BYTES {
-        return Err(AppError::BadRequest("file too large (max 25 MB)".into()));
-    }
-    let stored = Uuid::new_v4().simple().to_string();
-    tokio::fs::write(st.upload_dir.join(&stored), &data).await?;
     let uid = auth.id;
-    let size = data.len() as i64;
+    let size = size as i64;
     let (f2, m2, s2) = (filename.clone(), mime.clone(), stored.clone());
     let id = st
         .with_db(move |c| db::insert_attachment(c, uid, &f2, &m2, size, &s2))
@@ -599,11 +678,39 @@ async fn upload(State(st): State<AppState>, auth: AuthUser, mut mp: Multipart) -
     ))
 }
 
+/// Parse a single `bytes=a-b` / `bytes=a-` / `bytes=-n` range against a file of `len` bytes.
+/// `None` = not satisfiable.
+pub fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || len == 0 {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (start, end) = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        (len.saturating_sub(n), len - 1)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end = if b.is_empty() {
+            len - 1
+        } else {
+            b.parse::<u64>().ok()?.min(len - 1)
+        };
+        (start, end)
+    };
+    (start <= end && start < len).then_some((start, end))
+}
+
 async fn download(
     State(st): State<AppState>,
     auth: AuthUser,
     Path(aid): Path<i64>,
+    headers: axum::http::HeaderMap,
 ) -> Res<Response> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let uid = auth.id;
     let row = st
         .with_db(move |c| {
@@ -614,10 +721,11 @@ async fn download(
             Ok(row)
         })
         .await?;
-    let bytes = tokio::fs::read(st.upload_dir.join(&row.stored_name))
+    let mut file = tokio::fs::File::open(st.upload_dir.join(&row.stored_name))
         .await
         .map_err(|_| AppError::NotFound)?;
-    let inline = SAFE_INLINE_MIME.contains(&row.mime.as_str());
+    let len = file.metadata().await?.len();
+    let inline = is_inline_mime(&row.mime);
     let ascii_name: String = row
         .filename
         .chars()
@@ -634,13 +742,40 @@ async fn download(
         if inline { "inline" } else { "attachment" },
         ascii_name
     );
-    let mut resp = bytes.into_response();
+
+    // Range requests let <video> seek without downloading everything.
+    let (status, start, end) = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        Some(r) => match parse_range(r, len) {
+            Some((a, b)) => (axum::http::StatusCode::PARTIAL_CONTENT, a, b),
+            None => {
+                let mut resp = axum::http::StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{len}")) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+                return Ok(resp);
+            }
+        },
+        None => (axum::http::StatusCode::OK, 0, len.saturating_sub(1)),
+    };
+    let body_len = if len == 0 { 0 } else { end - start + 1 };
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    let body =
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file.take(body_len)));
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&row.mime)
             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(body_len));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if status == axum::http::StatusCode::PARTIAL_CONTENT
+        && let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{len}"))
+    {
+        h.insert(header::CONTENT_RANGE, v);
+    }
     h.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_str(&disposition).unwrap_or(HeaderValue::from_static("attachment")),
@@ -674,7 +809,7 @@ fn avatar_path(st: &AppState, uid: i64) -> std::path::PathBuf {
 }
 
 /// Tell the user and everyone who shares a guild/chat with them that their profile changed.
-async fn announce_user_update(st: &AppState, uid: i64) -> Res<Value> {
+pub(crate) async fn announce_user_update(st: &AppState, uid: i64) -> Res<Value> {
     let (user, peers) = st
         .with_db(move |c| Ok((db::user_json(c, uid)?, db::peers(c, uid)?)))
         .await?;
@@ -826,4 +961,23 @@ async fn update_file(
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_range;
+
+    #[test]
+    fn range_parsing() {
+        assert_eq!(parse_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_range("bytes=90-", 100), Some((90, 99)));
+        assert_eq!(parse_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_range("bytes=50-5000", 100), Some((50, 99)));
+        assert_eq!(parse_range("bytes=100-", 100), None);
+        assert_eq!(parse_range("bytes=9-3", 100), None);
+        assert_eq!(parse_range("bytes=0-1,5-6", 100), None);
+        assert_eq!(parse_range("bytes=-0", 100), None);
+        assert_eq!(parse_range("items=0-1", 100), None);
+        assert_eq!(parse_range("bytes=0-1", 0), None);
+    }
 }

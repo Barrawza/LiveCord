@@ -1,6 +1,7 @@
 import { Api, ApiError, authenticate, normalizeServerUrl, wsUrl, type ServerConfig } from "./api";
 import { type AudioSettings, loadAudioSettings, saveAudioSettings } from "./audio";
 import { ChatSocket } from "./connection";
+import { IdleMonitor, looksMobile, type IdleSource } from "./presence";
 import {
   type Action,
   type ConnectionStatus,
@@ -10,7 +11,7 @@ import {
   initialState,
   reduce,
 } from "./state";
-import type { Channel, Message, ServerEvent, Session } from "./types";
+import type { Channel, Message, Profile, ProfileConnection, ServerEvent, Session, User } from "./types";
 import { VoiceManager, type VoiceDeps, type VoiceLike } from "./voice";
 
 export interface StoreDeps {
@@ -18,10 +19,36 @@ export interface StoreDeps {
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null;
   now?: () => number;
   createVoice?: (deps: VoiceDeps) => VoiceLike;
+  /** Where to listen for keyboard/mouse activity (default: the window). null = no idle detection. */
+  idleSource?: IdleSource | null;
+  /** "mobile" marks this connection as a phone (default: guessed from the browser). */
+  client?: "desktop" | "mobile";
+  /** How often the server round trip is measured (ms). */
+  pingEveryMs?: number;
 }
 
+// kept from the first version so people stay signed in after the rename to LiveCord
 const SESSION_KEY = "discordlite.session";
+const IGNORED_KEY = "livecord.ignored";
+const MUTED_USERS_KEY = "livecord.muted-users";
 const PAGE_SIZE = 50;
+
+function readIds(storage: StoreDeps["storage"], key: string): number[] {
+  try {
+    const v: unknown = JSON.parse(storage?.getItem(key) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is number => typeof x === "number") : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeIds(storage: StoreDeps["storage"], key: string, ids: number[]): void {
+  try {
+    storage?.setItem(key, JSON.stringify(ids));
+  } catch {
+    /* just not remembered */
+  }
+}
 
 export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : "Something went wrong";
@@ -39,9 +66,19 @@ export class Store {
   private audio: AudioSettings;
   private audioListeners = new Set<() => void>();
   private cfg: Promise<ServerConfig> | null = null;
+  private idleMonitor: IdleMonitor | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private callTimer: ReturnType<typeof setInterval> | null = null;
+  private idle = false;
+  private activity: string | null = null;
+  private mutedBeforeDeafen = false;
+  private ignored: number[];
+  private mutedUsers: number[];
 
   constructor(private readonly deps: StoreDeps = {}) {
     this.audio = loadAudioSettings(deps.storage);
+    this.ignored = readIds(deps.storage, IGNORED_KEY);
+    this.mutedUsers = readIds(deps.storage, MUTED_USERS_KEY);
   }
 
   // ---------- microphone settings ----------
@@ -83,6 +120,76 @@ export class Store {
   async removeAvatar(): Promise<void> {
     const user = await this.requireApi().deleteAvatar();
     this.dispatch({ type: "event", event: { t: "user_update", user }, now: this.now() });
+  }
+
+  // ---------- profiles, friends, safety ----------
+
+  getProfile(userId: number): Promise<Profile> {
+    return this.requireApi().profile(userId);
+  }
+
+  async saveProfile(p: { nickname: string; bio: string; connections: ProfileConnection[] }): Promise<void> {
+    const user: User = await this.requireApi().saveProfile(p);
+    this.dispatch({ type: "event", event: { t: "user_update", user }, now: this.now() });
+  }
+
+  async changePassword(current: string, next: string): Promise<void> {
+    await this.requireApi().changePassword(current, next);
+  }
+
+  async loadSocial(): Promise<void> {
+    const api = this.api;
+    if (!api) return;
+    const [friends, blocked] = await Promise.all([api.friends(), api.blocks()]);
+    this.dispatch({ type: "friends", friends });
+    this.dispatch({ type: "blocked", ids: blocked });
+  }
+
+  async requestFriend(userId: number): Promise<void> {
+    await this.requireApi().requestFriend(userId);
+    await this.loadSocial();
+  }
+
+  async acceptFriend(userId: number): Promise<void> {
+    await this.requireApi().acceptFriend(userId);
+    await this.loadSocial();
+  }
+
+  async removeFriend(userId: number): Promise<void> {
+    await this.requireApi().removeFriend(userId);
+    await this.loadSocial();
+  }
+
+  async setBlocked(userId: number, on: boolean): Promise<void> {
+    const api = this.requireApi();
+    if (on) await api.block(userId);
+    else await api.unblock(userId);
+    await this.loadSocial();
+  }
+
+  async reportUser(userId: number, reason: string, messageId?: number): Promise<void> {
+    await this.requireApi().report(userId, reason, messageId);
+  }
+
+  /** Hide (or show again) a person's messages on this PC only. */
+  setIgnored(userId: number, on: boolean): void {
+    this.ignored = on ? [...new Set([...this.ignored, userId])] : this.ignored.filter((x) => x !== userId);
+    writeIds(this.deps.storage, IGNORED_KEY, this.ignored);
+    this.dispatch({ type: "ignored", ids: this.ignored });
+  }
+
+  searchMessages(channelId: number, q: string): Promise<Message[]> {
+    return this.requireApi().searchMessages(channelId, q);
+  }
+
+  // ---------- presence ----------
+
+  /** Tell everyone which game I am playing (null = nothing). */
+  setActivity(name: string | null): void {
+    const clean = name?.trim() || null;
+    if (clean === this.activity) return;
+    this.activity = clean;
+    this.socket?.send({ t: "activity", name: clean });
   }
 
   // ---------- calls ----------
@@ -152,8 +259,11 @@ export class Store {
     this.deps.storage?.setItem(SESSION_KEY, JSON.stringify(session));
     this.api = new Api(session.baseUrl, session.token);
     this.dispatch({ type: "session", session });
+    this.dispatch({ type: "ignored", ids: this.ignored });
+    this.dispatch({ type: "muted_users", ids: this.mutedUsers });
+    const client = this.deps.client ?? (typeof navigator !== "undefined" && looksMobile(navigator.userAgent) ? "mobile" : "desktop");
     this.socket = new ChatSocket(
-      wsUrl(session.baseUrl, session.token),
+      wsUrl(session.baseUrl, session.token, client),
       {
         onEvent: (ev) => this.onServerEvent(ev),
         onStatus: (s) => this.onStatus(s),
@@ -161,10 +271,43 @@ export class Store {
       this.deps.WebSocketImpl,
     );
     this.socket.connect();
+    this.startMonitors();
     await this.refresh();
   }
 
+  private startMonitors(): void {
+    this.stopMonitors();
+    const source = this.deps.idleSource !== undefined ? this.deps.idleSource : typeof window !== "undefined" ? window : null;
+    if (source) {
+      this.idleMonitor = new IdleMonitor(
+        (idle) => {
+          this.idle = idle;
+          this.socket?.send({ t: "status", idle });
+        },
+        { source, now: () => this.now(), hasActivity: () => this.activity !== null },
+      );
+      this.idleMonitor.start();
+    }
+    this.pingTimer = setInterval(() => this.socket?.send({ t: "ping", ts: this.now() }), this.deps.pingEveryMs ?? 5000);
+  }
+
+  private stopMonitors(): void {
+    this.idleMonitor?.stop();
+    this.idleMonitor = null;
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = null;
+    this.stopCallTimer();
+  }
+
+  private stopCallTimer(): void {
+    if (this.callTimer) clearInterval(this.callTimer);
+    this.callTimer = null;
+  }
+
   private stop(): void {
+    this.stopMonitors();
+    this.idle = false;
+    this.activity = null;
     this.socket?.close();
     this.socket = null;
     this.voice?.dispose();
@@ -189,12 +332,17 @@ export class Store {
   private onStatus(status: ConnectionStatus): void {
     this.dispatch({ type: "connection", status });
     if (status === "open") {
+      // a new connection starts out "active": say so again if we are idle or playing something
+      if (this.idle) this.socket?.send({ t: "status", idle: true });
+      if (this.activity) this.socket?.send({ t: "activity", name: this.activity });
+      this.socket?.send({ t: "ping", ts: this.now() });
       // After a reconnect, catch up on anything missed while offline.
       if (this.wasOpen) void this.refresh().catch(() => undefined);
       this.wasOpen = true;
     } else if (status === "reconnecting" && this.state.myVoice) {
       // The server removes us from voice when the socket drops.
       this.voice?.dispose();
+      this.stopCallTimer();
       this.dispatch({ type: "my_voice", voice: null });
     }
   }
@@ -203,7 +351,12 @@ export class Store {
     this.dispatch({ type: "event", event: ev, now: this.now() });
     if (ev.t === "voice_state") this.voice?.handleState(ev.channel_id, ev.users);
     else if (ev.t === "voice_signal") void this.voice?.handleSignal(ev.from, ev.data);
-    else if (ev.t === "voice_error") this.voice?.dispose();
+    else if (ev.t === "voice_error") {
+      this.voice?.dispose();
+      this.stopCallTimer();
+    } else if (ev.t === "pong") {
+      this.dispatch({ type: "ping", ping: { ...this.state.ping, server: Math.max(0, this.now() - ev.ts) } });
+    } else if (ev.t === "friend_update") void this.loadSocial().catch(() => undefined);
     else if (ev.t === "message_create") {
       // history for the open channel is already loaded, nothing else to do
     }
@@ -217,6 +370,7 @@ export class Store {
     const [summaries, dms] = await Promise.all([api.guilds(), api.dms()]);
     const guilds = await Promise.all(summaries.map((g) => api.guild(g.id)));
     this.dispatch({ type: "loaded", guilds, dms });
+    void this.loadSocial().catch(() => undefined);
     const sel = this.state.selection;
     if (!sel) {
       const first = guilds[0];
@@ -298,9 +452,9 @@ export class Store {
     return channel;
   }
 
-  async sendMessage(channelId: number, content: string, file?: File): Promise<Message> {
+  async sendMessage(channelId: number, content: string, file?: File, onProgress?: (fraction: number) => void): Promise<Message> {
     const api = this.requireApi();
-    const attachment = file ? await api.upload(file) : undefined;
+    const attachment = file ? await (onProgress ? api.uploadWithProgress(file, onProgress) : api.upload(file)) : undefined;
     const message = await api.sendMessage(channelId, content, attachment?.id);
     // The server clears the typing indicator when a message arrives, so the next keystroke must re-announce it.
     this.lastTyping = null;
@@ -333,11 +487,22 @@ export class Store {
       send: (ev) => void this.socket?.send(ev),
       onError: (m) => this.setNotice(m),
       audio: () => this.audio,
+      mutedUsers: () => this.mutedUsers,
+      onSpeaking: (ids) => this.dispatch({ type: "speaking", ids }),
+      onScreens: (ids) => this.dispatch({ type: "screens", ids }),
+      onScreenEnded: () => {
+        const mv = this.state.myVoice;
+        if (mv) this.dispatch({ type: "my_voice", voice: { ...mv, sharing: false } });
+      },
     });
     this.voice = voice;
     try {
       await voice.join(channelId);
-      this.dispatch({ type: "my_voice", voice: { channelId, muted: false } });
+      this.dispatch({
+        type: "my_voice",
+        voice: { channelId, muted: false, deafened: false, sharing: false, startedAt: this.now() },
+      });
+      this.startCallTimer();
     } catch (e) {
       voice.dispose();
       this.voice = null;
@@ -348,14 +513,79 @@ export class Store {
   leaveVoice(): void {
     this.voice?.leave();
     this.voice = null;
+    this.stopCallTimer();
     this.dispatch({ type: "my_voice", voice: null });
+  }
+
+  /** Measures the round trip to the other people in the call every few seconds. */
+  private startCallTimer(): void {
+    this.stopCallTimer();
+    const poll = async () => {
+      const peer = (await this.voice?.rtt?.()) ?? null;
+      if (this.voice && this.state.myVoice) this.dispatch({ type: "ping", ping: { ...this.state.ping, peer } });
+    };
+    this.callTimer = setInterval(() => void poll(), 3000);
   }
 
   toggleMute(): void {
     const mv = this.state.myVoice;
     if (!mv || !this.voice) return;
+    // unmuting while deafened also lets you hear again, like Discord
+    if (mv.deafened) {
+      this.voice.setDeafened?.(false);
+      this.voice.setMuted(false);
+      this.dispatch({ type: "my_voice", voice: { ...mv, muted: false, deafened: false } });
+      return;
+    }
     this.voice.setMuted(!mv.muted);
     this.dispatch({ type: "my_voice", voice: { ...mv, muted: !mv.muted } });
+  }
+
+  /** Deafen = hear nobody (and nobody hears you). Un-deafening restores the previous mute state. */
+  toggleDeafen(): void {
+    const mv = this.state.myVoice;
+    if (!mv || !this.voice) return;
+    if (!mv.deafened) {
+      this.mutedBeforeDeafen = mv.muted;
+      this.voice.setMuted(true);
+      this.voice.setDeafened?.(true);
+      this.dispatch({ type: "my_voice", voice: { ...mv, muted: true, deafened: true } });
+    } else {
+      const muted = this.mutedBeforeDeafen;
+      this.voice.setDeafened?.(false);
+      this.voice.setMuted(muted);
+      this.dispatch({ type: "my_voice", voice: { ...mv, muted, deafened: false } });
+    }
+  }
+
+  async toggleScreenShare(): Promise<void> {
+    const mv = this.state.myVoice;
+    if (!mv || !this.voice) return;
+    try {
+      if (mv.sharing) {
+        this.voice.stopScreenShare?.();
+        this.dispatch({ type: "my_voice", voice: { ...mv, sharing: false } });
+      } else {
+        await this.voice.startScreenShare?.();
+        const cur = this.state.myVoice;
+        if (cur) this.dispatch({ type: "my_voice", voice: { ...cur, sharing: true } });
+      }
+    } catch (e) {
+      this.setNotice(errorText(e));
+    }
+  }
+
+  /** The video of someone's shared screen (or my own preview), for a <video> element. */
+  getScreen(userId: number): MediaStream | null {
+    return this.voice?.getScreen?.(userId) ?? null;
+  }
+
+  /** Mute one person for myself (they are not told). Remembered on this PC. */
+  setUserMuted(userId: number, on: boolean): void {
+    this.mutedUsers = on ? [...new Set([...this.mutedUsers, userId])] : this.mutedUsers.filter((x) => x !== userId);
+    writeIds(this.deps.storage, MUTED_USERS_KEY, this.mutedUsers);
+    this.voice?.setUserMuted?.(userId, on);
+    this.dispatch({ type: "muted_users", ids: this.mutedUsers });
   }
 
   private requireApi(): Api {

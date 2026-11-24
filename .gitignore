@@ -1,9 +1,9 @@
-target/
 node_modules/
 dist/
-data/
-*.db
-*.db-wal
-*.db-shm
-# update-signing PRIVATE key: never commit or share it
-client/src-tauri/keys/
+src-tauri/target/
+target/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

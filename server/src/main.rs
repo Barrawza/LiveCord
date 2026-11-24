@@ -22,7 +22,10 @@ async fn main() {
         "discord-lite server listening on {bind}, data in {}",
         data.display()
     );
-    axum::serve(listener, router(state))
-        .await
-        .expect("server error");
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("server error");
 }

@@ -34,8 +34,9 @@ describe("normalizeServerUrl / wsUrl", () => {
     expect(() => normalizeServerUrl("http://")).toThrow(ApiError);
   });
   it("derives websocket urls and encodes the token", () => {
-    expect(wsUrl("http://h:1", "a b")).toBe("ws://h:1/ws?token=a%20b");
-    expect(wsUrl("https://h", "t")).toBe("wss://h/ws?token=t");
+    expect(wsUrl("http://h:1", "a b")).toBe("ws://h:1/ws?token=a%20b&client=desktop");
+    expect(wsUrl("http://h:1", "t", "mobile")).toBe("ws://h:1/ws?token=t&client=mobile");
+    expect(wsUrl("https://h", "t")).toBe("wss://h/ws?token=t&client=desktop");
   });
 });
 
@@ -108,7 +109,7 @@ describe("reducer: presence, typing, channels, voice", () => {
     expect(s.dms).toHaveLength(1);
   });
   it("updates voice rosters and clears empty ones; voice_error drops our call", () => {
-    let s = reduce(loggedIn(), { type: "my_voice", voice: { channelId: 11, muted: false } });
+    let s = reduce(loggedIn(), { type: "my_voice", voice: { channelId: 11, muted: false, deafened: false, sharing: false, startedAt: 0 } });
     s = ev(s, { t: "voice_state", channel_id: 11, users: [1, 2] });
     expect(s.voice[11]).toEqual([1, 2]);
     s = ev(s, { t: "voice_state", channel_id: 11, users: [] });
@@ -135,7 +136,8 @@ describe("voice planning", () => {
     expect(planPeers([], [2], 1, false)).toEqual({ joined: false, offerTo: [], remove: [] });
   });
   it("parses only well-formed signals", () => {
-    expect(parseSignal({ type: "offer", sdp: "x" })).toEqual({ type: "offer", sdp: "x" });
+    expect(parseSignal({ type: "offer", sdp: "x" })).toEqual({ type: "offer", sdp: "x", fresh: true });
+    expect(parseSignal({ type: "offer", sdp: "x", fresh: false })).toEqual({ type: "offer", sdp: "x", fresh: false });
     expect(parseSignal({ type: "answer", sdp: "y" })).toEqual({ type: "answer", sdp: "y" });
     expect(parseSignal({ type: "candidate", candidate: { candidate: "c" } })).toEqual({
       type: "candidate",

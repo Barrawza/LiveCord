@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Discord Lite",
-  "version": "0.2.0",
+  "productName": "LiveCord",
+  "version": "0.3.0",
   "identifier": "com.discordlite.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Discord Lite",
+        "title": "LiveCord",
         "width": 1180,
         "height": 760,
         "minWidth": 860,
@@ -23,11 +23,13 @@
           "effects": [
             "mica"
           ]
-        }
+        },
+        "visible": false,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; media-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost http: https: ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; media-src 'self' blob: http: https:; connect-src 'self' ipc: http://ipc.localhost http: https: ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {
@@ -41,7 +43,7 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "shortDescription": "Lightweight chat client",
+    "shortDescription": "Self-hosted chat, calls and screen sharing",
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
@@ -57,7 +59,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "REPLACED_BY_BUILD_SCRIPT",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY1OENCRDQ2RDUzNDFDQTEKUldTaEhEVFZScjJNOVFWNGNybmFnM2pTa0hTNTFXaUpGVXhRZFBvU0tkVDBtbDZtcWpCMzU0b1gK",
       "endpoints": []
     }
   }

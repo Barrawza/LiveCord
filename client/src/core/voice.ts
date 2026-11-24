@@ -1,4 +1,4 @@
-import { defaultAudioSettings, openMic, type AudioSettings, type MicHandle } from "./audio";
+import { defaultAudioSettings, gateStep, openMic, rmsDb, type AudioSettings, type GateState, type MicHandle } from "./audio";
 import type { ClientEvent } from "./types";
 
 export interface VoicePlan {
@@ -21,14 +21,16 @@ export function planPeers(known: number[], users: number[], me: number, hasJoine
 }
 
 export type SignalData =
-  | { type: "offer"; sdp: string }
+  /** `fresh` = the first offer of a new connection; otherwise it renegotiates a running one (screen share on/off). */
+  | { type: "offer"; sdp: string; fresh: boolean }
   | { type: "answer"; sdp: string }
   | { type: "candidate"; candidate: RTCIceCandidateInit };
 
 export function parseSignal(data: unknown): SignalData | null {
   if (typeof data !== "object" || data === null) return null;
   const d = data as Record<string, unknown>;
-  if (d.type === "offer" && typeof d.sdp === "string") return { type: "offer", sdp: d.sdp };
+  // an offer without the flag comes from the first version of the protocol: treat it as a new connection
+  if (d.type === "offer" && typeof d.sdp === "string") return { type: "offer", sdp: d.sdp, fresh: d.fresh !== false };
   if (d.type === "answer" && typeof d.sdp === "string") return { type: "answer", sdp: d.sdp };
   if (d.type === "candidate" && typeof d.candidate === "object" && d.candidate !== null) {
     return { type: "candidate", candidate: d.candidate as RTCIceCandidateInit };
@@ -36,13 +38,25 @@ export function parseSignal(data: unknown): SignalData | null {
   return null;
 }
 
+/** Sound louder than this (dBFS) counts as somebody talking. */
+export const SPEAKING_DB = -50;
+const SPEAKING_HOLD_MS = 300;
+
 export interface VoiceDeps {
   myId: number;
   send(ev: ClientEvent): void;
   onError(message: string): void;
   iceServers?: RTCIceServer[];
-  /** Current microphone settings (read when joining). */
+  /** Current microphone / speaker settings (read when joining). */
   audio?: () => AudioSettings;
+  /** People I muted for myself. */
+  mutedUsers?: () => number[];
+  /** Called whenever the set of people talking changes. */
+  onSpeaking?: (ids: number[]) => void;
+  /** Called whenever the set of people whose screen can be watched changes. */
+  onScreens?: (ids: number[]) => void;
+  /** The browser's own "Stop sharing" button was used. */
+  onScreenEnded?: () => void;
 }
 
 interface Peer {
@@ -50,6 +64,13 @@ interface Peer {
   audio: HTMLAudioElement;
   pending: RTCIceCandidateInit[];
   remoteSet: boolean;
+  /** First offer/answer exchange is done: from now on changes are renegotiated. */
+  negotiable: boolean;
+  makingOffer: boolean;
+  screen: MediaStream | null;
+  screenSender: RTCRtpSender | null;
+  analyser: AnalyserNode | null;
+  gate: GateState;
 }
 
 export interface VoiceLike {
@@ -57,7 +78,14 @@ export interface VoiceLike {
   leave(): void;
   dispose(): void;
   setMuted(muted: boolean): void;
-  /** Apply changed microphone settings to a running call. */
+  setDeafened?(deafened: boolean): void;
+  setUserMuted?(userId: number, muted: boolean): void;
+  startScreenShare?(): Promise<void>;
+  stopScreenShare?(): void;
+  getScreen?(userId: number): MediaStream | null;
+  /** Worst round trip to the other people in the call, in ms. */
+  rtt?(): Promise<number | null>;
+  /** Apply changed microphone / speaker settings to a running call. */
   updateAudio?(settings: AudioSettings): Promise<void>;
   /** Input level in dBFS for a meter; optional. */
   level?(): number;
@@ -65,27 +93,51 @@ export interface VoiceLike {
   handleSignal(from: number, data: unknown): Promise<void>;
 }
 
-/** Mesh WebRTC audio: one RTCPeerConnection per other person in the channel. */
+type SinkAudio = HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+
+/** Mesh WebRTC audio (plus screen video): one RTCPeerConnection per other person in the channel. */
 export class VoiceManager implements VoiceLike {
   private mic: MicHandle | null = null;
   private stream: MediaStream | null = null;
+  private screen: MediaStream | null = null;
   private peers = new Map<number, Peer>();
   private channelId: number | null = null;
   private hasJoined = false;
   private muted = false;
+  private deafened = false;
+  private userMuted = new Set<number>();
+  private ctx: AudioContext | null = null;
+  private meter: ReturnType<typeof setInterval> | null = null;
+  private myGate: GateState = { open: false, lastLoud: 0 };
+  private speaking: number[] = [];
+  private sink = "";
 
   constructor(private readonly deps: VoiceDeps) {}
 
   async join(channelId: number): Promise<void> {
-    this.mic = await openMic(this.deps.audio?.() ?? defaultAudioSettings);
+    const settings = this.deps.audio?.() ?? defaultAudioSettings;
+    this.sink = settings.outputDeviceId;
+    this.userMuted = new Set(this.deps.mutedUsers?.() ?? []);
+    this.mic = await openMic(settings);
     this.stream = this.mic.stream;
     this.stream.getAudioTracks().forEach((t) => (t.enabled = !this.muted));
     this.channelId = channelId;
     this.hasJoined = false;
+    if (typeof AudioContext !== "undefined") {
+      try {
+        this.ctx = new AudioContext();
+        void this.ctx.resume().catch(() => undefined);
+      } catch {
+        this.ctx = null;
+      }
+    }
+    this.meter = setInterval(() => this.measure(), 100);
     this.deps.send({ t: "voice_join", channel_id: channelId });
   }
 
   async updateAudio(settings: AudioSettings): Promise<void> {
+    this.sink = settings.outputDeviceId;
+    this.peers.forEach((p) => this.applySink(p.audio));
     await this.mic?.update(settings);
   }
 
@@ -97,6 +149,130 @@ export class VoiceManager implements VoiceLike {
     this.muted = muted;
     this.stream?.getAudioTracks().forEach((t) => (t.enabled = !muted));
   }
+
+  setDeafened(deafened: boolean): void {
+    this.deafened = deafened;
+    this.peers.forEach((p, id) => this.applyMute(id, p));
+  }
+
+  setUserMuted(userId: number, muted: boolean): void {
+    if (muted) this.userMuted.add(userId);
+    else this.userMuted.delete(userId);
+    const p = this.peers.get(userId);
+    if (p) this.applyMute(userId, p);
+  }
+
+  // ---------- screen sharing ----------
+
+  async startScreenShare(): Promise<void> {
+    if (this.channelId === null || this.screen) return;
+    if (!navigator.mediaDevices?.getDisplayMedia) throw new Error("Screen sharing is not available in this window.");
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: false });
+    } catch (e) {
+      const name = e instanceof DOMException ? e.name : "";
+      if (name === "NotAllowedError" || name === "AbortError") throw new Error("Screen sharing was cancelled.");
+      throw new Error("Could not start screen sharing.");
+    }
+    const track = stream.getVideoTracks()[0];
+    if (!track) throw new Error("No screen was selected.");
+    track.onended = () => {
+      if (this.screen === stream) {
+        this.stopScreenShare();
+        this.deps.onScreenEnded?.();
+      }
+    };
+    this.screen = stream;
+    for (const peer of this.peers.values()) this.addScreenTo(peer);
+    this.emitScreens();
+  }
+
+  stopScreenShare(): void {
+    const stream = this.screen;
+    if (!stream) return;
+    this.screen = null;
+    stream.getTracks().forEach((t) => {
+      t.onended = null;
+      t.stop();
+    });
+    for (const peer of this.peers.values()) {
+      if (peer.screenSender) {
+        try {
+          peer.pc.removeTrack(peer.screenSender);
+        } catch {
+          /* connection already closing */
+        }
+        peer.screenSender = null;
+      }
+    }
+    this.emitScreens();
+  }
+
+  getScreen(userId: number): MediaStream | null {
+    return userId === this.deps.myId ? this.screen : (this.peers.get(userId)?.screen ?? null);
+  }
+
+  private addScreenTo(peer: Peer): void {
+    const track = this.screen?.getVideoTracks()[0];
+    if (!track || !this.screen || peer.screenSender) return;
+    peer.screenSender = peer.pc.addTrack(track, this.screen);
+  }
+
+  private emitScreens(): void {
+    const ids: number[] = [];
+    if (this.screen) ids.push(this.deps.myId);
+    for (const [id, p] of this.peers) if (p.screen) ids.push(id);
+    this.deps.onScreens?.(ids);
+  }
+
+  // ---------- ping ----------
+
+  async rtt(): Promise<number | null> {
+    let worst: number | null = null;
+    for (const peer of this.peers.values()) {
+      try {
+        const stats = await peer.pc.getStats();
+        stats.forEach((r) => {
+          const s = r as { type?: string; state?: string; nominated?: boolean; currentRoundTripTime?: number };
+          if (s.type === "candidate-pair" && s.state === "succeeded" && s.nominated && typeof s.currentRoundTripTime === "number") {
+            const ms = Math.round(s.currentRoundTripTime * 1000);
+            worst = worst === null ? ms : Math.max(worst, ms);
+          }
+        });
+      } catch {
+        /* peer closed meanwhile */
+      }
+    }
+    return worst;
+  }
+
+  // ---------- who is talking ----------
+
+  private measure(): void {
+    const now = performance.now();
+    const talking: number[] = [];
+    if (this.mic && !this.muted && !this.deafened) {
+      this.myGate = gateStep(this.myGate, this.mic.level(), now, SPEAKING_DB, SPEAKING_HOLD_MS);
+      if (this.myGate.open) talking.push(this.deps.myId);
+    } else {
+      this.myGate = { open: false, lastLoud: 0 };
+    }
+    for (const [id, peer] of this.peers) {
+      if (!peer.analyser) continue;
+      const buf = new Float32Array(peer.analyser.fftSize);
+      peer.analyser.getFloatTimeDomainData(buf);
+      peer.gate = gateStep(peer.gate, rmsDb(buf), now, SPEAKING_DB, SPEAKING_HOLD_MS);
+      if (peer.gate.open && !this.userMuted.has(id)) talking.push(id);
+    }
+    talking.sort((a, b) => a - b);
+    if (talking.join(",") !== this.speaking.join(",")) {
+      this.speaking = talking;
+      this.deps.onSpeaking?.(talking);
+    }
+  }
+
+  // ---------- signalling ----------
 
   handleState(channelId: number, users: number[]): void {
     if (channelId !== this.channelId) return;
@@ -112,19 +288,29 @@ export class VoiceManager implements VoiceLike {
     if (!data) return;
     try {
       if (data.type === "offer") {
-        this.closePeer(from);
-        const peer = this.createPeer(from);
+        let peer = this.peers.get(from);
+        if (data.fresh || !peer) {
+          this.closePeer(from);
+          peer = this.createPeer(from);
+        } else {
+          // renegotiation (screen share started/stopped). Perfect negotiation: if both sides offer at
+          // once, the "polite" one (higher id) gives way and the other one ignores the colliding offer.
+          const collision = peer.makingOffer || peer.pc.signalingState !== "stable";
+          if (collision && this.deps.myId < from) return;
+        }
         await peer.pc.setRemoteDescription({ type: "offer", sdp: data.sdp });
         peer.remoteSet = true;
         await this.flushPending(peer);
-        const answer = await peer.pc.createAnswer();
-        await peer.pc.setLocalDescription(answer);
-        this.deps.send({ t: "voice_signal", to: from, data: { type: "answer", sdp: answer.sdp } });
+        await peer.pc.setLocalDescription();
+        const answer = peer.pc.localDescription;
+        this.deps.send({ t: "voice_signal", to: from, data: { type: "answer", sdp: answer?.sdp } });
+        peer.negotiable = true;
       } else if (data.type === "answer") {
         const peer = this.peers.get(from);
-        if (!peer) return;
+        if (!peer || peer.pc.signalingState !== "have-local-offer") return;
         await peer.pc.setRemoteDescription({ type: "answer", sdp: data.sdp });
         peer.remoteSet = true;
+        peer.negotiable = true;
         await this.flushPending(peer);
       } else {
         const peer = this.peers.get(from);
@@ -144,12 +330,22 @@ export class VoiceManager implements VoiceLike {
   }
 
   dispose(): void {
+    if (this.meter) clearInterval(this.meter);
+    this.meter = null;
+    this.stopScreenShare();
     [...this.peers.keys()].forEach((id) => this.closePeer(id));
     this.mic?.stop();
     this.mic = null;
     this.stream = null;
+    void this.ctx?.close().catch(() => undefined);
+    this.ctx = null;
     this.channelId = null;
     this.hasJoined = false;
+    if (this.speaking.length) {
+      this.speaking = [];
+      this.deps.onSpeaking?.([]);
+    }
+    this.deps.onScreens?.([]);
   }
 
   private async flushPending(peer: Peer): Promise<void> {
@@ -161,12 +357,30 @@ export class VoiceManager implements VoiceLike {
     try {
       this.closePeer(to);
       const peer = this.createPeer(to);
-      const offer = await peer.pc.createOffer();
-      await peer.pc.setLocalDescription(offer);
-      this.deps.send({ t: "voice_signal", to, data: { type: "offer", sdp: offer.sdp } });
+      peer.makingOffer = true;
+      try {
+        await peer.pc.setLocalDescription();
+      } finally {
+        peer.makingOffer = false;
+      }
+      this.deps.send({ t: "voice_signal", to, data: { type: "offer", sdp: peer.pc.localDescription?.sdp, fresh: true } });
     } catch {
       this.deps.onError("Could not start a voice connection.");
       this.closePeer(to);
+    }
+  }
+
+  /** Sends a new offer for a running connection (after a screen was added or removed). */
+  private async renegotiate(id: number, peer: Peer): Promise<void> {
+    if (!peer.negotiable) return;
+    try {
+      peer.makingOffer = true;
+      await peer.pc.setLocalDescription();
+      this.deps.send({ t: "voice_signal", to: id, data: { type: "offer", sdp: peer.pc.localDescription?.sdp, fresh: false } });
+    } catch {
+      /* the other side will retry through its own negotiationneeded */
+    } finally {
+      peer.makingOffer = false;
     }
   }
 
@@ -174,18 +388,58 @@ export class VoiceManager implements VoiceLike {
     const pc = new RTCPeerConnection({
       iceServers: this.deps.iceServers ?? [{ urls: "stun:stun.l.google.com:19302" }],
     });
-    const audio = new Audio();
+    const audio: SinkAudio = new Audio();
     audio.autoplay = true;
-    const peer: Peer = { pc, audio, pending: [], remoteSet: false };
+    const peer: Peer = {
+      pc,
+      audio,
+      pending: [],
+      remoteSet: false,
+      negotiable: false,
+      makingOffer: false,
+      screen: null,
+      screenSender: null,
+      analyser: null,
+      gate: { open: false, lastLoud: 0 },
+    };
+    this.applySink(audio);
+    this.applyMute(id, peer);
     this.stream?.getTracks().forEach((t) => pc.addTrack(t, this.stream as MediaStream));
+    this.addScreenTo(peer);
+    pc.onnegotiationneeded = () => void this.renegotiate(id, peer);
     pc.onicecandidate = (e) => {
       if (e.candidate) {
         this.deps.send({ t: "voice_signal", to: id, data: { type: "candidate", candidate: e.candidate.toJSON() } });
       }
     };
     pc.ontrack = (e) => {
-      audio.srcObject = e.streams[0] ?? new MediaStream([e.track]);
+      if (e.track.kind === "video") {
+        const shared = e.streams[0] ?? new MediaStream([e.track]);
+        peer.screen = shared;
+        const gone = () => {
+          if (peer.screen === shared) {
+            peer.screen = null;
+            this.emitScreens();
+          }
+        };
+        shared.onremovetrack = gone;
+        e.track.onended = gone;
+        this.emitScreens();
+        return;
+      }
+      const remote = e.streams[0] ?? new MediaStream([e.track]);
+      audio.srcObject = remote;
       void audio.play().catch(() => undefined);
+      if (this.ctx) {
+        try {
+          const analyser = this.ctx.createAnalyser();
+          analyser.fftSize = 1024;
+          this.ctx.createMediaStreamSource(remote).connect(analyser);
+          peer.analyser = analyser;
+        } catch {
+          peer.analyser = null;
+        }
+      }
     };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "failed") {
@@ -196,14 +450,25 @@ export class VoiceManager implements VoiceLike {
     return peer;
   }
 
+  private applySink(audio: SinkAudio): void {
+    if (typeof audio.setSinkId === "function") void audio.setSinkId(this.sink).catch(() => undefined);
+  }
+
+  private applyMute(id: number, peer: Peer): void {
+    peer.audio.muted = this.deafened || this.userMuted.has(id);
+  }
+
   private closePeer(id: number): void {
     const peer = this.peers.get(id);
     if (!peer) return;
     this.peers.delete(id);
+    const hadScreen = peer.screen !== null;
     peer.pc.onicecandidate = null;
     peer.pc.ontrack = null;
     peer.pc.onconnectionstatechange = null;
+    peer.pc.onnegotiationneeded = null;
     peer.pc.close();
     peer.audio.srcObject = null;
+    if (hadScreen) this.emitScreens();
   }
 }

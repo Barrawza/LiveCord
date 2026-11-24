@@ -1,9 +1,13 @@
-import { StrictMode, useEffect, useState } from "react";
+import { StrictMode, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { FluentProvider } from "@fluentui/react-components";
 import App from "./App";
 import { detectMica } from "./core/platform";
-import { darkTheme, lightTheme } from "./theme";
+import { makeTheme } from "./theme";
+import { resolveDark } from "./core/prefs";
+import { openExternal } from "./core/desktop";
+import { usePrefs } from "./hooks";
+import { Greeting } from "./components/Greeting";
 import "./styles.css";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -40,15 +44,22 @@ function useMica(): boolean {
 }
 
 function Root() {
-  const dark = usePrefersDark();
+  const systemDark = usePrefersDark();
+  const prefs = usePrefs();
+  const dark = resolveDark(prefs.mode, systemDark);
+  const theme = useMemo(() => makeTheme(prefs.accent, dark), [prefs.accent, dark]);
   const mica = useMica();
+  useEffect(() => {
+    document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  }, [dark]);
   return (
     <FluentProvider
-      theme={dark ? darkTheme : lightTheme}
+      theme={theme}
       className={dark ? "app-dark" : "app-light"}
       style={{ height: "100%", background: mica ? "transparent" : undefined }}
     >
       <App />
+      <Greeting />
     </FluentProvider>
   );
 }
@@ -58,3 +69,12 @@ createRoot(document.getElementById("root") as HTMLElement).render(
     <Root />
   </StrictMode>,
 );
+
+// Links that open a new tab would do nothing inside the desktop window: send them to the real browser.
+document.addEventListener("click", (e) => {
+  const a = (e.target as HTMLElement | null)?.closest?.("a[target=_blank]") as HTMLAnchorElement | null;
+  if (a && /^https?:/i.test(a.href) && "__TAURI_INTERNALS__" in window) {
+    e.preventDefault();
+    void openExternal(a.href);
+  }
+});

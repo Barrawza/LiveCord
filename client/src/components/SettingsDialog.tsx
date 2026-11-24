@@ -10,6 +10,7 @@ import {
   DialogSurface,
   DialogTitle,
   Field,
+  Input,
   MessageBar,
   MessageBarBody,
   ProgressBar,
@@ -26,8 +27,11 @@ import {
 import { GATE_MAX_DB, GATE_MIN_DB, openMic, type AudioSettings, type MicHandle } from "../core/audio";
 import { avatarFromFile } from "../core/image";
 import { errorText } from "../core/store";
+import { ACCENTS, type ThemeMode } from "../core/prefs";
+import { getShellSettings, quitApp, setAutostart, setCloseToTray, type ShellSettings } from "../core/desktop";
+import { ACCENT_HUES, accentSwatch } from "../theme";
 import { appVersion, checkForUpdate, installUpdate, isDesktop, type UpdateInfo } from "../core/updater";
-import { store, useAppState, useAudioSettings } from "../hooks";
+import { openProfile, prefsStore, store, useAppState, useAudioSettings, usePrefs } from "../hooks";
 import { UserAvatar } from "./common";
 
 const useStyles = makeStyles({
@@ -36,9 +40,93 @@ const useStyles = makeStyles({
   profile: { display: "flex", alignItems: "center", gap: "16px" },
   row: { display: "flex", gap: "8px", flexWrap: "wrap" },
   meter: { display: "flex", flexDirection: "column", gap: "4px" },
+  swatches: { display: "flex", gap: "10px", flexWrap: "wrap" },
 });
 
-function Profile() {
+function PasswordForm() {
+  const s = useStyles();
+  const [cur, setCur] = useState("");
+  const [next, setNext] = useState("");
+  const [again, setAgain] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const submit = async () => {
+    if (next.length < 8) return setMsg({ ok: false, text: "The new password must be at least 8 characters." });
+    if (next !== again) return setMsg({ ok: false, text: "The two new passwords are different." });
+    setBusy(true);
+    setMsg(null);
+    try {
+      await store.changePassword(cur, next);
+      setCur("");
+      setNext("");
+      setAgain("");
+      setMsg({ ok: true, text: "Password changed. Other devices were signed out." });
+    } catch (e) {
+      setMsg({ ok: false, text: errorText(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className={s.panel} style={{ minHeight: 0 }}>
+      <Subtitle2>Change password</Subtitle2>
+      <Field label="Current password"><Input type="password" value={cur} onChange={(_, d) => setCur(d.value)} autoComplete="current-password" aria-label="Current password" /></Field>
+      <Field label="New password (8+ characters)"><Input type="password" value={next} onChange={(_, d) => setNext(d.value)} autoComplete="new-password" aria-label="New password" /></Field>
+      <Field label="Repeat new password"><Input type="password" value={again} onChange={(_, d) => setAgain(d.value)} autoComplete="new-password" aria-label="Repeat new password" /></Field>
+      <div className={s.row}>
+        <Button appearance="primary" disabled={busy || !cur || !next} onClick={() => void submit()}>
+          {busy ? <Spinner size="tiny" /> : "Change password"}
+        </Button>
+      </div>
+      {msg && (
+        <MessageBar intent={msg.ok ? "success" : "error"}>
+          <MessageBarBody>{msg.text}</MessageBarBody>
+        </MessageBar>
+      )}
+    </div>
+  );
+}
+
+function Appearance() {
+  const s = useStyles();
+  const prefs = usePrefs();
+  return (
+    <div className={s.panel}>
+      <Field label="Theme">
+        <Select value={prefs.mode} onChange={(_, d) => prefsStore.set({ mode: d.value as ThemeMode })} aria-label="Theme">
+          <option value="system">Follow Windows</option>
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+        </Select>
+      </Field>
+      <Field label="Accent colour">
+        <div className={s.swatches} role="radiogroup" aria-label="Accent colour">
+          {ACCENTS.map((a) => (
+            <button
+              key={a}
+              role="radio"
+              aria-checked={prefs.accent === a}
+              aria-label={ACCENT_HUES[a].label}
+              title={ACCENT_HUES[a].label}
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: "50%",
+                cursor: "pointer",
+                padding: 0,
+                border: prefs.accent === a ? "3px solid currentColor" : "3px solid transparent",
+                backgroundColor: accentSwatch(a),
+              }}
+              onClick={() => prefsStore.set({ accent: a })}
+            />
+          ))}
+        </div>
+      </Field>
+    </div>
+  );
+}
+
+function Profile({ onClose }: { onClose: () => void }) {
   const s = useStyles();
   const state = useAppState();
   const me = state.session?.user;
@@ -46,6 +134,10 @@ function Profile() {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   if (!me) return null;
+  const editProfile = () => {
+    onClose();
+    openProfile(me.id);
+  };
 
   const pick = async (f: File | undefined) => {
     if (!f) return;
@@ -76,9 +168,10 @@ function Profile() {
   return (
     <div className={s.panel}>
       <div className={s.profile}>
-        <UserAvatar userId={me.id} name={me.username} size={96} />
+        <UserAvatar userId={me.id} name={me.nickname?.trim() || me.username} size={96} />
         <div>
-          <Subtitle2 block>{me.username}</Subtitle2>
+          <Subtitle2 block>{me.nickname?.trim() || me.username}</Subtitle2>
+          <Caption1 block>@{me.username}</Caption1>
           <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>Your photo is cropped to a square and shown next to your messages.</Caption1>
         </div>
       </div>
@@ -102,12 +195,14 @@ function Profile() {
             Remove photo
           </Button>
         ) : null}
+        <Button onClick={editProfile}>Edit nickname, bio &amp; connections</Button>
       </div>
       {msg && (
         <MessageBar intent={msg.ok ? "success" : "error"}>
           <MessageBarBody>{msg.text}</MessageBarBody>
         </MessageBar>
       )}
+      <PasswordForm />
     </div>
   );
 }
@@ -120,6 +215,8 @@ function VoiceSettings() {
   const s = useStyles();
   const audio = useAudioSettings();
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([]);
+  const prefs = usePrefs();
   const [testing, setTesting] = useState(false);
   const [level, setLevel] = useState(-120);
   const [open, setOpen] = useState(true);
@@ -132,8 +229,10 @@ function VoiceSettings() {
     try {
       const all = await navigator.mediaDevices.enumerateDevices();
       setDevices(all.filter((d) => d.kind === "audioinput" && d.deviceId));
+      setOutputs(all.filter((d) => d.kind === "audiooutput" && d.deviceId));
     } catch {
       setDevices([]);
+      setOutputs([]);
     }
   };
 
@@ -189,6 +288,17 @@ function VoiceSettings() {
           ))}
         </Select>
       </Field>
+      <Field label="Speakers / headphones" hint="Where you hear other people. Applies right away, even during a call.">
+        <Select value={audio.outputDeviceId} onChange={(_, d) => set({ outputDeviceId: d.value })} aria-label="Speakers">
+          <option value="">System default</option>
+          {outputs.map((d, i) => (
+            <option key={d.deviceId} value={d.deviceId}>
+              {d.label || `Speakers ${i + 1}`}
+            </option>
+          ))}
+        </Select>
+      </Field>
+      <Switch checked={prefs.showPing} onChange={(_, d) => prefsStore.set({ showPing: d.checked })} label="Show ping in calls" />
       <Switch
         checked={audio.noiseSuppression}
         onChange={(_, d) => set({ noiseSuppression: d.checked })}
@@ -241,6 +351,12 @@ function AppSettings() {
   const [status, setStatus] = useState<string | null>(null);
   const [installing, setInstalling] = useState(false);
   const desktop = isDesktop();
+  const prefs = usePrefs();
+  const [shell, setShell] = useState<ShellSettings | null>(null);
+
+  useEffect(() => {
+    void getShellSettings().then(setShell);
+  }, []);
 
   useEffect(() => {
     void appVersion().then(setVersion).catch(() => undefined);
@@ -274,6 +390,16 @@ function AppSettings() {
     <div className={s.panel}>
       <Body1>Version {version ?? "(browser preview)"}</Body1>
       <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>Server: {base}</Caption1>
+      {desktop && shell && (
+        <>
+          <Switch checked={shell.autostart} label="Start LiveCord when Windows starts" onChange={(_, d) => { setShell({ ...shell, autostart: d.checked }); void setAutostart(d.checked); }} />
+          <Switch checked={shell.closeToTray} label="Closing the window keeps LiveCord running in the tray" onChange={(_, d) => { setShell({ ...shell, closeToTray: d.checked }); void setCloseToTray(d.checked); }} />
+          <Switch checked={prefs.showGame} label="Show the game I'm playing" onChange={(_, d) => prefsStore.set({ showGame: d.checked })} />
+          <div className={s.row}>
+            <Button onClick={() => void quitApp()}>Quit LiveCord completely</Button>
+          </div>
+        </>
+      )}
       {desktop ? (
         <>
           <div className={s.row}>
@@ -304,7 +430,7 @@ function AppSettings() {
 
 export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const s = useStyles();
-  const [tab, setTab] = useState<"profile" | "voice" | "app">("profile");
+  const [tab, setTab] = useState<"profile" | "look" | "voice" | "app">("profile");
   return (
     <Dialog open={open} onOpenChange={(_, d) => !d.open && onClose()}>
       <DialogSurface className={s.surface}>
@@ -312,11 +438,13 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
           <DialogTitle>Settings</DialogTitle>
           <DialogContent>
             <TabList selectedValue={tab} onTabSelect={(_, d) => setTab(d.value as typeof tab)}>
-              <Tab value="profile">Profile</Tab>
+              <Tab value="profile">Account</Tab>
+              <Tab value="look">Appearance</Tab>
               <Tab value="voice">Voice &amp; audio</Tab>
               <Tab value="app">App</Tab>
             </TabList>
-            {tab === "profile" && <Profile />}
+            {tab === "profile" && <Profile onClose={onClose} />}
+            {tab === "look" && <Appearance />}
             {tab === "voice" && <VoiceSettings />}
             {tab === "app" && <AppSettings />}
           </DialogContent>

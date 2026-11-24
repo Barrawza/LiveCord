@@ -4,6 +4,7 @@ import { chatTitle } from "../core/format";
 import { userName } from "../core/state";
 import { store, useAppState } from "../hooks";
 import { UserAvatar } from "./common";
+import { CallStage } from "./CallStage";
 
 const useStyles = makeStyles({
   view: { flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "16px", padding: "24px", textAlign: "center" },
@@ -27,6 +28,13 @@ export function VoiceChannelView({ channelId, name }: { channelId: number; name:
   const state = useAppState();
   const users = state.voice[channelId] ?? [];
   const inThis = state.myVoice?.channelId === channelId;
+  if (inThis) {
+    return (
+      <section className={s.view} aria-label={`Voice channel ${name}`} style={{ padding: 0, justifyContent: "flex-start", alignItems: "stretch" }}>
+        <CallStage channelId={channelId} />
+      </section>
+    );
+  }
   return (
     <section className={s.view} aria-label={`Voice channel ${name}`}>
       <Speaker224Regular fontSize={40} />
@@ -37,7 +45,7 @@ export function VoiceChannelView({ channelId, name }: { channelId: number; name:
         <div className={s.roster}>
           {users.map((id) => (
             <div className={s.person} key={id}>
-              <UserAvatar userId={id} name={userName(state, id)} size={40} speaking />
+              <UserAvatar userId={id} name={userName(state, id)} size={40} speaking={state.speaking.includes(id)} />
               <Caption1 style={{ overflowWrap: "anywhere" }}>{userName(state, id)}</Caption1>
             </div>
           ))}

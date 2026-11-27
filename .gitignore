@@ -1,9 +1,24 @@
-target/
+# Dependencies and builds
 node_modules/
 dist/
-data/
-*.db
-*.db-wal
-*.db-shm
-# update-signing PRIVATE key: never commit or share it
-client/src-tauri/keys/
+target/
+client/src-tauri/target/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Tauri private signing key
+client/src-tauri/keys/updater.key
+
+# Runtime database
+server/data/*.db
+server/data/*.db-shm
+server/data/*.db-wal
+
+# User uploads
+server/data/uploads/
+
+# Logs
+*.log

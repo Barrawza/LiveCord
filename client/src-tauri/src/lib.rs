@@ -137,16 +137,32 @@ fn feed_url(base_url: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-async fn find_update(
-    app: &AppHandle,
-    base_url: &str,
-) -> Result<Option<tauri_plugin_updater::Update>, String> {
-    let url = feed_url(base_url)?;
-    if url.scheme() != "https" {
-        return Err(
-            "Updates need an https:// server address (for example a Cloudflare tunnel).".into(),
-        );
+/// GitHub Releases feed, only when the app was built by the release workflow
+/// (it sets LIVECORD_UPDATE_REPO=owner/repo at compile time; local builds have none).
+fn github_feed() -> Option<Url> {
+    let repo = option_env!("LIVECORD_UPDATE_REPO")?.trim();
+    if repo.is_empty() {
+        return None;
     }
+    Url::parse(&format!(
+        "https://github.com/{repo}/releases/latest/download/latest.json"
+    ))
+    .ok()
+}
+
+/// Compare dotted versions numerically (`0.10.0` > `0.9.0`); anything non-numeric counts as 0.
+fn version_key(v: &str) -> Vec<u64> {
+    v.trim_start_matches('v')
+        .split(['.', '-', '+'])
+        .take(3)
+        .map(|p| p.parse().unwrap_or(0))
+        .collect()
+}
+
+async fn check_feed(
+    app: &AppHandle,
+    url: Url,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
     let updater = app
         .updater_builder()
         .endpoints(vec![url])
@@ -154,6 +170,54 @@ async fn find_update(
         .build()
         .map_err(|e| e.to_string())?;
     updater.check().await.map_err(|e| e.to_string())
+}
+
+/// Asks the LiveCord server's own feed and (when built by the release workflow) the GitHub
+/// release feed, and returns the newest signed installer either of them offers.
+async fn find_update(
+    app: &AppHandle,
+    base_url: &str,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    let mut feeds: Vec<Url> = Vec::new();
+    let mut first_error: Option<String> = None;
+    match feed_url(base_url) {
+        Ok(url) if url.scheme() == "https" => feeds.push(url),
+        Ok(_) => {
+            first_error = Some(
+                "Updates need an https:// server address (for example a Cloudflare tunnel).".into(),
+            )
+        }
+        Err(e) => first_error = Some(e),
+    }
+    feeds.extend(github_feed());
+
+    let mut best: Option<tauri_plugin_updater::Update> = None;
+    let mut answered = false;
+    for url in feeds {
+        match check_feed(app, url).await {
+            Ok(found) => {
+                answered = true;
+                if let Some(u) = found {
+                    let newer = match &best {
+                        Some(b) => version_key(&u.version) > version_key(&b.version),
+                        None => true,
+                    };
+                    if newer {
+                        best = Some(u);
+                    }
+                }
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    match (best, answered, first_error) {
+        (Some(u), _, _) => Ok(Some(u)),
+        (None, true, _) => Ok(None),
+        (None, false, Some(e)) => Err(e),
+        (None, false, None) => Err("No update feed is configured.".into()),
+    }
 }
 
 /// Is a newer signed installer published on the server? `None` when this version is current.
@@ -253,7 +317,14 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::feed_url;
+    use super::{feed_url, version_key};
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(version_key("0.10.0") > version_key("0.9.9"));
+        assert!(version_key("v1.0.0") > version_key("0.99.0"));
+        assert_eq!(version_key("0.4.0"), version_key("v0.4.0"));
+    }
 
     #[test]
     fn feed_url_carries_the_server_base() {

@@ -59,7 +59,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "REPLACED_BY_BUILD_SCRIPT",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY1OENCRDQ2RDUzNDFDQTEKUldTaEhEVFZScjJNOVFWNGNybmFnM2pTa0hTNTFXaUpGVXhRZFBvU0tkVDBtbDZtcWpCMzU0b1gK",
       "endpoints": []
     }
   }

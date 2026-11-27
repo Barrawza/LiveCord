@@ -1,0 +1,88 @@
+# Builds the signed Windows installer and publishes a GitHub Release when you push a tag like v0.4.1.
+#
+# One-time setup (see RELEASING.md): the PRIVATE update key is stored as the repository secret
+# TAURI_SIGNING_PRIVATE_KEY; the PUBLIC key is committed as client/src-tauri/updater.pub.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            server
+            client/src-tauri
+
+      - name: Tag must match the app version
+        shell: bash
+        run: |
+          v=$(node -p "require('./client/package.json').version")
+          c=$(node -p "require('./client/src-tauri/tauri.conf.json').version")
+          echo "package.json=$v tauri.conf.json=$c tag=${GITHUB_REF_NAME}"
+          if [ "$v" != "$c" ]; then echo "::error::package.json and tauri.conf.json versions differ"; exit 1; fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "v$v" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match app version $v. Run: node client/scripts/bump-version.mjs <version>"; exit 1
+          fi
+
+      - name: Secret is present
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then echo "::error::Repository secret TAURI_SIGNING_PRIVATE_KEY is not set. See RELEASING.md."; exit 1; fi
+
+      - name: Install client dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Use the committed public update key
+        working-directory: client
+        run: node scripts/prepare-updater.mjs
+
+      - name: Build the server program
+        working-directory: server
+        run: cargo build --release
+
+      - name: Build, sign and publish the installer
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          # empty is correct for a key made without a password
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # makes the app also look for updates on this repository's releases
+          LIVECORD_UPDATE_REPO: ${{ github.repository }}
+        with:
+          projectPath: client
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseName: LiveCord ${{ github.ref_name }}
+          releaseBody: |
+            Install `LiveCord_*_x64-setup.exe`. Installed copies of LiveCord offer this update by themselves (Settings > App).
+            `discord-lite-server.exe` is the server program for whoever hosts.
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+
+      - name: Attach the server program
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${GITHUB_REF_NAME}" server/target/release/discord-lite-server.exe --clobber

@@ -55,16 +55,16 @@ html.tauri body {
 
 /* ---- look & feel ---- */
 
-/* Behind the side panels (when Mica is not available) a soft gradient replaces the flat colour. */
-.app-dark {
-  background: linear-gradient(160deg, #1d1840 0%, #14141d 52%, #0e1b2c 100%) !important;
-}
+/* The page behind the panels follows the chosen colour theme and the light/dark switch (set by FluentProvider
+   as --lc-* variables). It is always painted, so light mode is light even when Windows itself is in dark mode
+   (the Mica backdrop follows the Windows theme, not the app's own). */
+.app-dark,
 .app-light {
-  background: linear-gradient(160deg, #e9e6ff 0%, #f6f6fb 52%, #e3f0ff 100%) !important;
+  background: var(--lc-page) !important;
 }
-html.tauri .app-dark,
-html.tauri .app-light {
-  background: transparent !important;
+html.tauri,
+html.tauri body {
+  background: transparent;
 }
 
 @keyframes ringPulse {

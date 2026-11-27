@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Main window: core defaults only (no filesystem, shell or HTTP plugin access).",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-set-fullscreen"]
 }

@@ -11,6 +11,8 @@ export interface AudioSettings {
   gateDb: number;
   /** Chosen microphone ("" = system default). */
   deviceId: string;
+  /** Chosen speakers / headphones for other people's voices ("" = system default). */
+  outputDeviceId: string;
 }
 
 export const defaultAudioSettings: AudioSettings = {
@@ -20,11 +22,13 @@ export const defaultAudioSettings: AudioSettings = {
   noiseGate: true,
   gateDb: -52,
   deviceId: "",
+  outputDeviceId: "",
 };
 
 export const GATE_MIN_DB = -70;
 export const GATE_MAX_DB = -20;
-const KEY = "discordlite.audio";
+const KEY = "livecord.audio";
+const OLD_KEY = "discordlite.audio";
 
 type Store = Pick<Storage, "getItem" | "setItem"> | null | undefined;
 
@@ -40,12 +44,13 @@ export function sanitizeAudioSettings(raw: unknown): AudioSettings {
     noiseGate: bool("noiseGate"),
     gateDb: Math.min(GATE_MAX_DB, Math.max(GATE_MIN_DB, Math.round(db))),
     deviceId: typeof o.deviceId === "string" ? o.deviceId : "",
+    outputDeviceId: typeof o.outputDeviceId === "string" ? o.outputDeviceId : "",
   };
 }
 
 export function loadAudioSettings(storage: Store): AudioSettings {
   try {
-    const raw = storage?.getItem(KEY);
+    const raw = storage?.getItem(KEY) ?? storage?.getItem(OLD_KEY);
     return sanitizeAudioSettings(raw ? JSON.parse(raw) : {});
   } catch {
     return { ...defaultAudioSettings };
@@ -102,6 +107,12 @@ export interface MicHandle {
   level(): number;
   /** Whether the gate currently lets sound through. */
   gateOpen(): boolean;
+  /** Mutes the voice only (soundboard clips keep playing). */
+  setMuted(muted: boolean): void;
+  /** Decode a sound file for the soundboard (null when Web Audio is unavailable). */
+  decode(data: ArrayBuffer): Promise<AudioBuffer | null>;
+  /** Mix a decoded clip into what other people hear (and play it for me too). Returns a stopper. */
+  playClip(buffer: AudioBuffer, volume: number): (() => void) | null;
   /** Apply changed settings to a running microphone (everything except the device). */
   update(s: AudioSettings): Promise<void>;
   stop(): void;
@@ -142,6 +153,9 @@ export async function openMic(settings: AudioSettings): Promise<MicHandle> {
       stream: raw,
       level: () => -120,
       gateOpen: () => true,
+      setMuted: (m) => raw.getAudioTracks().forEach((t) => (t.enabled = !m)),
+      decode: async () => null,
+      playClip: () => null,
       update: async (s) => {
         await Promise.all(raw.getAudioTracks().map((t) => t.applyConstraints(micConstraints({ ...s, deviceId: "" })).catch(() => undefined)));
       },
@@ -158,11 +172,14 @@ export async function openMic(settings: AudioSettings): Promise<MicHandle> {
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 1024;
   const gain = ctx.createGain();
+  const muteGain = ctx.createGain(); // voice mute lives here so soundboard clips can still be heard
   const dest = ctx.createMediaStreamDestination();
   source.connect(highpass);
   highpass.connect(analyser);
   highpass.connect(gain);
-  gain.connect(dest);
+  gain.connect(muteGain);
+  muteGain.connect(dest);
+  const clips = new Set<AudioBufferSourceNode>();
 
   let current = settings;
   let gate: GateState = { open: true, lastLoud: 0 };
@@ -182,12 +199,45 @@ export async function openMic(settings: AudioSettings): Promise<MicHandle> {
     stream: dest.stream,
     level: () => level,
     gateOpen: () => gate.open,
+    setMuted: (m) => muteGain.gain.setTargetAtTime(m ? 0 : 1, ctx.currentTime, 0.01),
+    decode: (data) => ctx.decodeAudioData(data).catch(() => null),
+    playClip: (buffer, volume) => {
+      void ctx.resume().catch(() => undefined);
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const g = ctx.createGain();
+      g.gain.value = Math.min(1, Math.max(0, volume));
+      src.connect(g);
+      g.connect(dest); // what the others hear
+      g.connect(ctx.destination); // what I hear
+      clips.add(src);
+      src.onended = () => {
+        clips.delete(src);
+        src.disconnect();
+        g.disconnect();
+      };
+      src.start();
+      return () => {
+        try {
+          src.stop();
+        } catch {
+          /* already finished */
+        }
+      };
+    },
     update: async (s) => {
       current = s;
       await Promise.all(raw.getAudioTracks().map((t) => t.applyConstraints(micConstraints({ ...s, deviceId: "" })).catch(() => undefined)));
     },
     stop: () => {
       clearInterval(timer);
+      clips.forEach((c) => {
+        try {
+          c.stop();
+        } catch {
+          /* finished */
+        }
+      });
       raw.getTracks().forEach((t) => t.stop());
       dest.stream.getTracks().forEach((t) => t.stop());
       void ctx.close().catch(() => undefined);

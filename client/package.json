@@ -1,7 +1,7 @@
 {
   "name": "discord-lite-client",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,7 +15,6 @@
     "@fluentui/react-components": "^9.75.2",
     "@fluentui/react-icons": "^2.0.347",
     "@tauri-apps/api": "^2.12.5",
-    "emoji-picker-element": "^1.29.1",
     "emoji-picker-element-data": "^1.8.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

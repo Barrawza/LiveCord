@@ -20,6 +20,21 @@ pub struct Hub {
     /// user id -> voice channel they are in
     pub user_voice: HashMap<i64, i64>,
     pub next_conn: u64,
+    /// connection id -> what we know about that connection
+    pub meta: HashMap<u64, ConnMeta>,
+    /// user id -> the game / activity they announced (shown next to their name)
+    pub activity: HashMap<i64, String>,
+    /// users who turned on Do Not Disturb (shown to friends as a red dot)
+    pub dnd: std::collections::HashSet<i64>,
+    /// user id -> (muted, deafened) while they are in a call
+    pub voice_flags: HashMap<i64, (bool, bool)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ConnMeta {
+    pub uid: i64,
+    pub idle: bool,
+    pub mobile: bool,
 }
 
 #[derive(Clone)]
@@ -84,18 +99,33 @@ impl AppState {
         let me_online = self.is_online(uid);
         for &o in others.iter().filter(|o| **o != uid) {
             if self.is_online(o) {
-                self.send_to(
-                    &[uid],
-                    &json!({ "t": "presence", "user_id": o, "online": true }),
-                );
+                self.send_to(&[uid], &self.presence_json(o));
             }
             if me_online {
-                self.send_to(
-                    &[o],
-                    &json!({ "t": "presence", "user_id": uid, "online": true }),
-                );
+                self.send_to(&[o], &self.presence_json(uid));
             }
         }
+    }
+
+    /// Everything others see about a user: online, idle (every open window idle), on mobile
+    /// (any open connection is a phone) and what they are playing.
+    pub fn presence_json(&self, uid: i64) -> Value {
+        let h = self.hub.lock().unwrap_or_else(|e| e.into_inner());
+        let conns: Vec<&ConnMeta> = h
+            .conns
+            .get(&uid)
+            .map(|v| v.iter().filter_map(|(id, _)| h.meta.get(id)).collect())
+            .unwrap_or_default();
+        let online = h.conns.get(&uid).is_some_and(|v| !v.is_empty());
+        json!({
+            "t": "presence",
+            "user_id": uid,
+            "online": online,
+            "idle": online && !conns.is_empty() && conns.iter().all(|m| m.idle),
+            "mobile": conns.iter().any(|m| m.mobile),
+            "dnd": online && h.dnd.contains(&uid),
+            "activity": if online { h.activity.get(&uid).cloned() } else { None },
+        })
     }
 
     pub fn is_online(&self, uid: i64) -> bool {

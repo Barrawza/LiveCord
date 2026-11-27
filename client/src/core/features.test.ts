@@ -34,7 +34,7 @@ describe("incoming calls", () => {
   it("rings on call_ring and stops when answered", () => {
     let s = ev(base(), { t: "call_ring", channel_id: 50, from: 2 });
     expect(s.incomingCall).toEqual({ channelId: 50, from: 2 });
-    s = reduce(s, { type: "my_voice", voice: { channelId: 50, muted: false } });
+    s = reduce(s, { type: "my_voice", voice: { channelId: 50, muted: false, deafened: false, sharing: false, startedAt: 0 } });
     expect(s.incomingCall).toBeNull();
   });
   it("can be declined", () => {
@@ -42,7 +42,7 @@ describe("incoming calls", () => {
     expect(s.incomingCall).toBeNull();
   });
   it("does not ring someone who is already in a call", () => {
-    let s = reduce(base(), { type: "my_voice", voice: { channelId: 99, muted: false } });
+    let s = reduce(base(), { type: "my_voice", voice: { channelId: 99, muted: false, deafened: false, sharing: false, startedAt: 0 } });
     s = ev(s, { t: "call_ring", channel_id: 50, from: 2 });
     expect(s.incomingCall).toBeNull();
   });
@@ -102,7 +102,7 @@ describe("microphone settings", () => {
     const storage = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v) };
     saveAudioSettings(storage, { ...defaultAudioSettings, noiseGate: false, gateDb: -33 });
     expect(loadAudioSettings(storage)).toMatchObject({ noiseGate: false, gateDb: -33 });
-    mem.set("discordlite.audio", "{not json");
+    mem.set("livecord.audio", "{not json");
     expect(loadAudioSettings(storage)).toEqual(defaultAudioSettings);
     expect(() => saveAudioSettings({ getItem: () => null, setItem: () => { throw new Error("full"); } }, defaultAudioSettings)).not.toThrow();
     expect(loadAudioSettings(null)).toEqual(defaultAudioSettings);

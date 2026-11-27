@@ -1,10 +1,124 @@
-//! Discord Lite desktop shell. All chat logic lives in the web frontend and the self-hosted server;
+//! LiveCord desktop shell. All chat logic lives in the web frontend and the self-hosted server;
 //! this crate hosts the WebView2 window and performs signed self-updates from the server the user
 //! is signed in to.
 
-use serde::Serialize;
-use tauri::{AppHandle, Url};
+mod games;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, Url, WindowEvent,
+};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
+
+/// Closing the window hides it to the tray instead of quitting (switchable in Settings).
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
+
+#[derive(Serialize, Deserialize)]
+struct ShellFile {
+    close_to_tray: bool,
+}
+
+fn shell_file(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|d| d.join("shell.json"))
+}
+
+fn load_shell_file(app: &AppHandle) {
+    let saved = shell_file(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<ShellFile>(&t).ok());
+    if let Some(f) = saved {
+        CLOSE_TO_TRAY.store(f.close_to_tray, Ordering::Relaxed);
+    }
+}
+
+fn save_shell_file(app: &AppHandle) {
+    if let Some(path) = shell_file(app) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = ShellFile {
+            close_to_tray: CLOSE_TO_TRAY.load(Ordering::Relaxed),
+        };
+        if let Ok(text) = serde_json::to_string(&file) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+#[derive(Serialize)]
+struct ShellSettings {
+    autostart: bool,
+    #[serde(rename = "closeToTray")]
+    close_to_tray: bool,
+}
+
+#[tauri::command]
+fn get_shell_settings(app: AppHandle) -> ShellSettings {
+    ShellSettings {
+        autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        close_to_tray: CLOSE_TO_TRAY.load(Ordering::Relaxed),
+    }
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable().map_err(|e| e.to_string())
+    } else {
+        manager.disable().map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+fn set_close_to_tray(app: AppHandle, enabled: bool) {
+    CLOSE_TO_TRAY.store(enabled, Ordering::Relaxed);
+    save_shell_file(&app);
+}
+
+/// Really close LiveCord (the window's close button only hides it to the tray).
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+/// The name of a recognised game running on this PC, if any.
+#[tauri::command]
+async fn detect_game() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| games::detect().map(str::to_string))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Opens a web link in the default browser. Only http(s) links are accepted.
+#[tauri::command]
+fn open_external(app: AppHandle, url: String) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("only web links can be opened".into());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
 
 #[derive(Serialize)]
 struct UpdateInfo {
@@ -68,10 +182,73 @@ async fn install_update(app: AppHandle, base_url: String) -> Result<(), String> 
 
 pub fn run() {
     tauri::Builder::default()
+        // a second launch (shortcut, autostart) just brings the running window back
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![check_update, install_update])
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .setup(|app| {
+            let handle = app.handle().clone();
+            load_shell_file(&handle);
+
+            let open = MenuItem::with_id(app, "open", "Open LiveCord", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit LiveCord", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("main")
+                .tooltip("LiveCord")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => show_main(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+
+            // started by Windows at login: stay in the tray instead of popping up
+            if !std::env::args().any(|a| a == "--hidden") {
+                show_main(&handle);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && CLOSE_TO_TRAY.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            check_update,
+            install_update,
+            get_shell_settings,
+            set_autostart,
+            set_close_to_tray,
+            quit_app,
+            detect_game,
+            open_external
+        ])
         .run(tauri::generate_context!())
-        .expect("error while running Discord Lite");
+        .expect("error while running LiveCord");
 }
 
 #[cfg(test)]

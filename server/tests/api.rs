@@ -18,7 +18,12 @@ async fn spawn() -> Srv {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, router(state)).await.unwrap();
+        axum::serve(
+            listener,
+            router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     Srv {
         base: format!("127.0.0.1:{}", addr.port()),
@@ -1132,7 +1137,8 @@ async fn calls_in_direct_messages_ring_the_other_person() {
     wa.send(json!({"t": "voice_leave"})).await;
     wb.send(json!({"t": "voice_leave"})).await;
 
-    // a later call rings again
+    // a later call rings again (once the room is really empty: the two leaves race otherwise)
+    wa.wait("voice_state", |v| v["users"] == json!([])).await;
     wb.send(json!({"t": "voice_join", "channel_id": cid})).await;
     let ring = wa.wait("call_ring", |_| true).await;
     assert_eq!(ring["from"].as_i64(), Some(bob.id));
@@ -1173,4 +1179,756 @@ async fn config_and_update_files() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.3.0: profiles, friends, blocks, reports, search, password, presence, admin, big uploads
+// ---------------------------------------------------------------------------------------------
+
+async fn put(s: &Srv, tok: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    s.call(Method::PUT, path, Some(tok), Some(body)).await
+}
+async fn post(s: &Srv, tok: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    s.call(Method::POST, path, Some(tok), Some(body)).await
+}
+async fn get(s: &Srv, tok: &str, path: &str) -> (StatusCode, Value) {
+    s.call(Method::GET, path, Some(tok), None).await
+}
+
+#[tokio::test]
+async fn profile_validation_and_nickname() {
+    let s = spawn().await;
+    let a = s.register("alice").await;
+    let (st, v) = put(
+        &s,
+        &a.token,
+        "/api/me/profile",
+        json!({"nickname": "  Ally  ", "bio": "hello there", "connections": [
+            {"kind": "twitter", "value": "ally_x"}, {"kind": "website", "value": "https://ally.example"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, p) = get(&s, &a.token, &format!("/api/users/{}/profile", a.id)).await;
+    assert_eq!(p["user"]["nickname"], "Ally");
+    assert_eq!(p["bio"], "hello there");
+    assert_eq!(p["connections"].as_array().unwrap().len(), 2);
+
+    let bad = [
+        json!({"nickname": "x".repeat(33)}),
+        json!({"bio": "x".repeat(301)}),
+        json!({"connections": [{"kind": "myspace", "value": "x"}]}),
+        json!({"connections": [{"kind": "twitter", "value": "has space"}]}),
+        json!({"connections": [{"kind": "website", "value": "http://insecure.example"}]}),
+        json!({"connections": (0..9).map(|i| json!({"kind": "twitter", "value": format!("u{i}")})).collect::<Vec<_>>()}),
+    ];
+    for b in bad {
+        let (st, v) = put(&s, &a.token, "/api/me/profile", b.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{b} -> {v}");
+    }
+    // unauthenticated
+    let (st, _) = s
+        .call(
+            Method::GET,
+            &format!("/api/users/{}/profile", a.id),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn friends_mutual_friends_and_removal() {
+    let s = spawn().await;
+    let (a, b, c) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    let mut wb = s.ws(&b).await;
+    wb.wait("ready", |_| true).await;
+
+    // self / unknown
+    let (st, _) = post(&s, &a.token, "/api/friends", json!({"user_id": a.id})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = post(&s, &a.token, "/api/friends", json!({"user_id": 9999})).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // alice -> bob request, bob sees it live and accepts
+    let (st, v) = post(&s, &a.token, "/api/friends", json!({"user_id": b.id})).await;
+    assert_eq!(
+        (st, v["friendship"].as_str()),
+        (StatusCode::OK, Some("pending_out"))
+    );
+    let ev = wb.wait("friend_update", |_| true).await;
+    assert_eq!(ev["friendship"], "pending_in");
+    let (_, l) = get(&s, &b.token, "/api/friends").await;
+    assert_eq!(l["incoming"][0]["id"].as_i64(), Some(a.id));
+    let (st, v) = post(
+        &s,
+        &b.token,
+        &format!("/api/friends/{}/accept", a.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        (st, v["friendship"].as_str()),
+        (StatusCode::OK, Some("friends"))
+    );
+
+    // carol is friends with both -> mutual friend for alice viewing bob
+    for (x, y) in [(&c, &a), (&c, &b)] {
+        post(&s, &x.token, "/api/friends", json!({"user_id": y.id})).await;
+        post(
+            &s,
+            &y.token,
+            &format!("/api/friends/{}/accept", x.id),
+            json!({}),
+        )
+        .await;
+    }
+    let (_, p) = get(&s, &a.token, &format!("/api/users/{}/profile", b.id)).await;
+    assert_eq!(p["friendship"], "friends");
+    assert_eq!(p["mutual_friends"][0]["id"].as_i64(), Some(c.id));
+
+    // removal
+    let (st, _) = s
+        .call(
+            Method::DELETE,
+            &format!("/api/friends/{}", b.id),
+            Some(&a.token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, p) = get(&s, &a.token, &format!("/api/users/{}/profile", b.id)).await;
+    assert_eq!(p["friendship"], "none");
+    // carol is still friends with both of them
+    assert_eq!(p["mutual_friends"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn blocking_stops_dms_messages_calls_and_requests() {
+    let s = spawn().await;
+    let (a, b) = (s.register("alice").await, s.register("bob").await);
+    let (st, dm) = post(&s, &a.token, "/api/dms", json!({"user_ids": [b.id]})).await;
+    assert_eq!(st, StatusCode::OK);
+    let cid = dm["id"].as_i64().unwrap();
+    let (st, _) = post(
+        &s,
+        &a.token,
+        &format!("/api/channels/{cid}/messages"),
+        json!({"content": "hi"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // bob blocks alice
+    let (st, _) = put(&s, &b.token, &format!("/api/blocks/{}", a.id), json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, bl) = get(&s, &b.token, "/api/blocks").await;
+    assert_eq!(bl[0].as_i64(), Some(a.id));
+    let (st, _) = post(
+        &s,
+        &a.token,
+        &format!("/api/channels/{cid}/messages"),
+        json!({"content": "again"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = post(&s, &a.token, "/api/friends", json!({"user_id": b.id})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = put(&s, &b.token, &format!("/api/blocks/{}", b.id), json!({})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // no ring for a blocked caller
+    let mut wa = s.ws(&a).await;
+    let mut wb = s.ws(&b).await;
+    wa.wait("ready", |_| true).await;
+    wb.wait("ready", |_| true).await;
+    wa.send(json!({"t": "voice_join", "channel_id": cid})).await;
+    wb.expect_none("call_ring").await;
+
+    // unblock restores messaging
+    let (st, _) = s
+        .call(
+            Method::DELETE,
+            &format!("/api/blocks/{}", a.id),
+            Some(&b.token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = post(
+        &s,
+        &a.token,
+        &format!("/api/channels/{cid}/messages"),
+        json!({"content": "back"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn reports_are_validated_and_stored() {
+    let s = spawn().await;
+    let (a, b) = (s.register("alice").await, s.register("bob").await);
+    let (st, _) = post(
+        &s,
+        &a.token,
+        "/api/reports",
+        json!({"user_id": b.id, "reason": ""}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = post(
+        &s,
+        &a.token,
+        "/api/reports",
+        json!({"user_id": a.id, "reason": "me"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = post(
+        &s,
+        &a.token,
+        "/api/reports",
+        json!({"user_id": 4242, "reason": "x"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = post(
+        &s,
+        &a.token,
+        "/api/reports",
+        json!({"user_id": b.id, "reason": "spam"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn password_change_revokes_other_sessions() {
+    let s = spawn().await;
+    let a = s.register("alice").await;
+    let (_, l) = s
+        .call(
+            Method::POST,
+            "/api/login",
+            None,
+            Some(json!({"username": "alice", "password": "password123"})),
+        )
+        .await;
+    let other = l["token"].as_str().unwrap().to_string();
+
+    let (st, _) = post(
+        &s,
+        &a.token,
+        "/api/me/password",
+        json!({"current_password": "nope", "new_password": "newpassword1"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = post(
+        &s,
+        &a.token,
+        "/api/me/password",
+        json!({"current_password": "password123", "new_password": "short"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = post(
+        &s,
+        &a.token,
+        "/api/me/password",
+        json!({"current_password": "password123", "new_password": "newpassword1"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    assert_eq!(get(&s, &a.token, "/api/me").await.0, StatusCode::OK);
+    assert_eq!(get(&s, &other, "/api/me").await.0, StatusCode::UNAUTHORIZED);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/login",
+            None,
+            Some(json!({"username": "alice", "password": "password123"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/login",
+            None,
+            Some(json!({"username": "alice", "password": "newpassword1"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn message_search_escapes_wildcards_and_checks_access() {
+    let s = spawn().await;
+    let (a, b) = (s.register("alice").await, s.register("bob").await);
+    let g = s.guild(&a, "Team").await;
+    let text = g["channels"][0]["id"].as_i64().unwrap();
+    for m in ["hello world", "100% sure", "snake_case", "plain"] {
+        post(
+            &s,
+            &a.token,
+            &format!("/api/channels/{text}/messages"),
+            json!({"content": m}),
+        )
+        .await;
+    }
+    let q = |t: &str| format!("/api/channels/{text}/search?q={}", t);
+    let (st, v) = get(&s, &a.token, &q("HELLO")).await;
+    assert_eq!((st, v.as_array().unwrap().len()), (StatusCode::OK, 1));
+    assert_eq!(
+        get(&s, &a.token, &q("%25"))
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get(&s, &a.token, &q("_")).await.1.as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        get(&s, &a.token, &q("zzz"))
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        get(&s, &a.token, &q("%20")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    // non-member
+    assert_eq!(
+        get(&s, &b.token, &q("hello")).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn presence_idle_mobile_activity_and_ping() {
+    let s = spawn().await;
+    let (a, b) = (s.register("alice").await, s.register("bob").await);
+    post(&s, &a.token, "/api/friends", json!({"user_id": b.id})).await;
+    post(
+        &s,
+        &b.token,
+        &format!("/api/friends/{}/accept", a.id),
+        json!({}),
+    )
+    .await;
+
+    let mut wb = s.ws(&b).await;
+    wb.wait("ready", |_| true).await;
+    // alice connects as a phone client
+    let (mut wa, _) = {
+        let (ws, _) = connect_async(format!(
+            "ws://{}/ws?token={}&client=mobile",
+            s.base, a.token
+        ))
+        .await
+        .unwrap();
+        (Ws(ws), ())
+    };
+    let p = wb
+        .wait("presence", |v| v["user_id"] == a.id && v["online"] == true)
+        .await;
+    assert_eq!(p["mobile"], true);
+    wa.wait("ready", |_| true).await;
+
+    wa.send(json!({"t": "status", "idle": true})).await;
+    wb.wait("presence", |v| v["user_id"] == a.id && v["idle"] == true)
+        .await;
+    wa.send(json!({"t": "activity", "name": "  Minecraft\u{7}  "}))
+        .await;
+    let p = wb
+        .wait("presence", |v| {
+            v["user_id"] == a.id && v["activity"] == "Minecraft"
+        })
+        .await;
+    assert_eq!(p["idle"], true);
+    wa.send(json!({"t": "activity", "name": null})).await;
+    wb.wait("presence", |v| {
+        v["user_id"] == a.id && v["activity"].is_null()
+    })
+    .await;
+    wa.send(json!({"t": "status", "idle": false})).await;
+    wb.wait("presence", |v| v["user_id"] == a.id && v["idle"] == false)
+        .await;
+
+    // ping -> pong echoing the timestamp
+    wa.send(json!({"t": "ping", "ts": 12345})).await;
+    let pong = wa.wait("pong", |_| true).await;
+    assert_eq!(pong["ts"], 12345);
+}
+
+#[tokio::test]
+async fn admin_page_only_from_the_server_pc() {
+    let s = spawn().await;
+    let a = s.register("alice").await;
+    let url = |p: &str| format!("http://{}{}", s.base, p);
+
+    let r = s.http.get(url("/admin")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.text().await.unwrap().contains("LiveCord admin"));
+
+    // through a tunnel / proxy
+    let r = s
+        .http
+        .get(url("/admin"))
+        .header("x-forwarded-for", "1.2.3.4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = s
+        .http
+        .get(url("/admin/api/overview"))
+        .header("cf-connecting-ip", "1.2.3.4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // another website in the browser
+    let r = s
+        .http
+        .get(url("/admin/api/overview"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // changes need the custom header
+    let body = json!({"password": "brandnewpass"});
+    let r = s
+        .http
+        .post(url(&format!("/admin/api/users/{}/password", a.id)))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = s
+        .http
+        .post(url(&format!("/admin/api/users/{}/password", a.id)))
+        .header("x-livecord-admin", "1")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    // old session is gone, new password works
+    assert_eq!(
+        get(&s, &a.token, "/api/me").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/login",
+            None,
+            Some(json!({"username": "alice", "password": "brandnewpass"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // overview + disable
+    let o: Value = s
+        .http
+        .get(url("/admin/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(o["stats"]["users"], 1);
+    let r = s
+        .http
+        .post(url(&format!("/admin/api/users/{}/disabled", a.id)))
+        .header("x-livecord-admin", "1")
+        .json(&json!({"disabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let (st, _) = s
+        .call(
+            Method::POST,
+            "/api/login",
+            None,
+            Some(json!({"username": "alice", "password": "brandnewpass"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // backup writes a file
+    let r = s
+        .http
+        .post(url("/admin/api/backup"))
+        .header("x-livecord-admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert!(
+        std::fs::metadata(v["path"].as_str().unwrap())
+            .unwrap()
+            .len()
+            > 0
+    );
+}
+
+#[tokio::test]
+async fn large_video_upload_limit_and_range_download() {
+    let s = spawn().await;
+    let a = s.register("alice").await;
+    let g = s.guild(&a, "Team").await;
+    let text = g["channels"][0]["id"].as_i64().unwrap();
+    let upload = |mime: &'static str, data: Vec<u8>| {
+        let url = format!("http://{}/api/upload", s.base);
+        let http = s.http.clone();
+        let tok = a.token.clone();
+        async move {
+            let part = reqwest::multipart::Part::bytes(data)
+                .file_name("clip.mp4")
+                .mime_str(mime)
+                .unwrap();
+            let r = http
+                .post(url)
+                .bearer_auth(tok)
+                .multipart(reqwest::multipart::Form::new().part("file", part))
+                .send()
+                .await
+                .unwrap();
+            (r.status(), r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    // 26 MB: over the 25 MB file limit, fine as a video
+    let mut mp4 = vec![0u8; 26 * 1024 * 1024];
+    mp4[4..8].copy_from_slice(b"ftyp");
+    let (st, att) = upload("video/mp4", mp4.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{att}");
+    assert_eq!(att["mime"], "video/mp4");
+    let (st, _) = upload("application/zip", mp4.clone()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // a fake "video" is not served inline as video
+    let (st, att2) = upload("video/mp4", vec![7u8; 64]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(att2["mime"], "application/octet-stream");
+
+    // attach + Range
+    let aid = att["id"].as_i64().unwrap();
+    let (st, _) = post(
+        &s,
+        &a.token,
+        &format!("/api/channels/{text}/messages"),
+        json!({"content": "", "attachment_id": aid}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let url = format!("http://{}/api/files/{aid}", s.base);
+    let r = s
+        .http
+        .get(&url)
+        .bearer_auth(&a.token)
+        .header("range", "bytes=4-7")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        r.headers()["content-range"].to_str().unwrap(),
+        format!("bytes 4-7/{}", mp4.len())
+    );
+    assert_eq!(&r.bytes().await.unwrap()[..], b"ftyp");
+    let r = s
+        .http
+        .get(&url)
+        .bearer_auth(&a.token)
+        .header("range", "bytes=999999999-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let r = s.http.get(&url).bearer_auth(&a.token).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["accept-ranges"], "bytes");
+}
+
+async fn upload_png(s: &Srv, token: &str, name: &str) -> i64 {
+    let part = reqwest::multipart::Part::bytes(vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4])
+        .file_name(name.to_string())
+        .mime_str("image/png")
+        .unwrap();
+    let r = s
+        .http
+        .post(format!("http://{}/api/upload", s.base))
+        .bearer_auth(token)
+        .multipart(reqwest::multipart::Form::new().part("file", part))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    r.json::<Value>().await.unwrap()["id"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn messages_can_carry_several_attachments() {
+    let s = spawn().await;
+    let (alice, bob, carol) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    let text = g["channels"][0]["id"].as_i64().unwrap();
+    s.join(&alice, gid, &bob).await;
+
+    let mut ids = vec![];
+    for i in 0..3 {
+        ids.push(upload_png(&s, &alice.token, &format!("p{i}.png")).await);
+    }
+    let path = format!("/api/channels/{text}/messages");
+    let (st, msg) = post(&s, &alice.token, &path, json!({"attachment_ids": ids})).await;
+    assert_eq!(st, StatusCode::OK, "{msg}");
+    let names: Vec<&str> = msg["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["filename"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["p0.png", "p1.png", "p2.png"]);
+    // the first one is still exposed as `attachment` for older clients
+    assert_eq!(msg["attachment"]["id"], ids[0]);
+
+    // history returns the same list, and every attachment is downloadable by a member
+    let (_, hist) = get(&s, &bob.token, &format!("{path}?limit=10")).await;
+    assert_eq!(hist[0]["attachments"].as_array().unwrap().len(), 3);
+    for id in &ids {
+        let r = s
+            .http
+            .get(format!("http://{}/api/files/{id}", s.base))
+            .bearer_auth(&bob.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "file {id}");
+        let r = s
+            .http
+            .get(format!("http://{}/api/files/{id}", s.base))
+            .bearer_auth(&carol.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "outsider file {id}");
+    }
+
+    // reuse is refused, someone else's upload is refused, and there is an upper limit
+    let (st, _) = post(&s, &alice.token, &path, json!({"attachment_ids": [ids[0]]})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let theirs = upload_png(&s, &bob.token, "b.png").await;
+    let (st, _) = post(&s, &alice.token, &path, json!({"attachment_ids": [theirs]})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let mut many = vec![];
+    for i in 0..11 {
+        many.push(upload_png(&s, &alice.token, &format!("m{i}.png")).await);
+    }
+    let (st, _) = post(&s, &alice.token, &path, json!({"attachment_ids": many})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn do_not_disturb_is_part_of_presence() {
+    let s = spawn().await;
+    let (a, b) = (s.register("alice").await, s.register("bob").await);
+    post(&s, &a.token, "/api/friends", json!({"user_id": b.id})).await;
+    post(
+        &s,
+        &b.token,
+        &format!("/api/friends/{}/accept", a.id),
+        json!({}),
+    )
+    .await;
+    let mut wb = s.ws(&b).await;
+    wb.wait("ready", |_| true).await;
+    let mut wa = s.ws(&a).await;
+    wa.wait("ready", |_| true).await;
+    wb.wait("presence", |v| v["user_id"] == a.id && v["online"] == true)
+        .await;
+
+    wa.send(json!({"t": "dnd", "on": true})).await;
+    let p = wb
+        .wait("presence", |v| v["user_id"] == a.id && v["dnd"] == true)
+        .await;
+    assert_eq!(p["online"], true);
+    wa.send(json!({"t": "dnd", "on": false})).await;
+    wb.wait("presence", |v| v["user_id"] == a.id && v["dnd"] == false)
+        .await;
+}
+
+#[tokio::test]
+async fn mute_and_deafen_flags_are_shared_with_the_call() {
+    let s = spawn().await;
+    let (alice, bob) = (s.register("alice").await, s.register("bob").await);
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    s.join(&alice, gid, &bob).await;
+    let (_, ch) = post(
+        &s,
+        &alice.token,
+        &format!("/api/guilds/{gid}/channels"),
+        json!({"name": "talk", "kind": "voice"}),
+    )
+    .await;
+    let voice = ch["id"].as_i64().unwrap();
+
+    let mut wa = s.ws(&alice).await;
+    wa.wait("ready", |_| true).await;
+    let mut wb = s.ws(&bob).await;
+    wb.wait("ready", |_| true).await;
+    wa.send(json!({"t": "voice_join", "channel_id": voice}))
+        .await;
+    wb.send(json!({"t": "voice_join", "channel_id": voice}))
+        .await;
+    wb.wait("voice_state", |v| v["users"].as_array().unwrap().len() == 2)
+        .await;
+
+    // flags outside a call are ignored; inside one they reach everyone in the room
+    wa.send(json!({"t": "voice_flags", "muted": true, "deafened": false}))
+        .await;
+    let v = wb
+        .wait("voice_state", |v| {
+            v["flags"][alice.id.to_string()]["muted"] == true
+        })
+        .await;
+    assert_eq!(v["flags"][alice.id.to_string()]["deafened"], false);
+
+    // a connection that opens later sees them in `ready`
+    let mut wb2 = s.ws(&bob).await;
+    let ready = wb2.wait("ready", |_| true).await;
+    assert_eq!(ready["voice_flags"][alice.id.to_string()]["muted"], true);
+
+    // leaving the call clears them
+    wa.send(json!({"t": "voice_leave"})).await;
+    let v = wb
+        .wait("voice_state", |v| v["users"] == json!([bob.id]))
+        .await;
+    assert!(v["flags"].get(alice.id.to_string()).is_none());
 }

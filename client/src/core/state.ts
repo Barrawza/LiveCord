@@ -1,4 +1,5 @@
-import type { Channel, Guild, Message, ServerEvent, Session, User } from "./types";
+import { OFFLINE, toPresence } from "./presence";
+import type { Channel, Friends, Guild, Message, PresenceInfo, ServerEvent, Session, User, VoiceFlags } from "./types";
 
 export type Selection =
   | { kind: "guild"; guildId: number; channelId: number | null }
@@ -9,7 +10,22 @@ export type ConnectionStatus = "idle" | "connecting" | "open" | "reconnecting";
 export interface VoiceSession {
   channelId: number;
   muted: boolean;
+  /** Deafened = nobody can be heard (and the microphone is muted too). */
+  deafened: boolean;
+  /** I am sharing my screen. */
+  sharing: boolean;
+  /** When the call started for me (ms since epoch), for the call-length timer. */
+  startedAt: number;
 }
+
+export interface PingInfo {
+  /** Round trip to the LiveCord server in ms. */
+  server: number | null;
+  /** Round trip to the other people in the call (worst one) in ms. */
+  peer: number | null;
+}
+
+export const noFriends: Friends = { friends: [], incoming: [], outgoing: [] };
 
 export interface State {
   session: Session | null;
@@ -22,6 +38,22 @@ export interface State {
   /** True when older history may still exist for a channel. */
   hasMore: Record<number, boolean>;
   online: Record<number, boolean>;
+  /** idle / mobile / playing-a-game details for everyone we know about */
+  presence: Record<number, PresenceInfo>;
+  friends: Friends;
+  /** people I blocked */
+  blocked: number[];
+  /** people I ignore (their messages are hidden on this PC only) */
+  ignored: number[];
+  /** people I muted for myself in calls (only on this PC) */
+  mutedUsers: number[];
+  /** people currently talking in my call */
+  speaking: number[];
+  /** who is muted / deafened in the calls I can see */
+  voiceFlags: Record<number, VoiceFlags>;
+  /** people whose shared screen I can watch (includes me when I share) */
+  screens: number[];
+  ping: PingInfo;
   /** channel id -> user id -> expiry timestamp (ms) */
   typing: Record<number, Record<number, number>>;
   /** voice channel id -> users in it */
@@ -45,6 +77,15 @@ export const initialState: State = {
   loaded: {},
   hasMore: {},
   online: {},
+  presence: {},
+  friends: noFriends,
+  blocked: [],
+  ignored: [],
+  mutedUsers: [],
+  speaking: [],
+  voiceFlags: {},
+  screens: [],
+  ping: { server: null, peer: null },
   typing: {},
   voice: {},
   unread: {},
@@ -66,6 +107,13 @@ export type Action =
   | { type: "event"; event: ServerEvent; now: number }
   | { type: "my_voice"; voice: VoiceSession | null }
   | { type: "dismiss_call" }
+  | { type: "friends"; friends: Friends }
+  | { type: "blocked"; ids: number[] }
+  | { type: "ignored"; ids: number[] }
+  | { type: "muted_users"; ids: number[] }
+  | { type: "speaking"; ids: number[] }
+  | { type: "screens"; ids: number[] }
+  | { type: "ping"; ping: PingInfo }
   | { type: "notice"; message: string | null }
   | { type: "reset" };
 
@@ -142,12 +190,28 @@ export function reduce(state: State, action: Action): State {
       return {
         ...state,
         myVoice: action.voice,
+        // leaving a call clears everything that only makes sense inside it
+        ...(action.voice ? {} : { speaking: [], screens: [], ping: { server: state.ping.server, peer: null } }),
         // answering (or starting) a call ends any ringing for that chat
         incomingCall:
           action.voice && state.incomingCall?.channelId === action.voice.channelId ? null : state.incomingCall,
       };
     case "dismiss_call":
       return { ...state, incomingCall: null };
+    case "friends":
+      return { ...state, friends: action.friends };
+    case "blocked":
+      return { ...state, blocked: action.ids };
+    case "ignored":
+      return { ...state, ignored: action.ids };
+    case "muted_users":
+      return { ...state, mutedUsers: action.ids };
+    case "speaking":
+      return { ...state, speaking: action.ids };
+    case "screens":
+      return { ...state, screens: action.ids };
+    case "ping":
+      return { ...state, ping: action.ping };
     case "event":
       return applyEvent(state, action.event, action.now);
   }
@@ -160,10 +224,19 @@ function applyEvent(state: State, ev: ServerEvent, now: number): State {
       for (const id of ev.online) online[id] = true;
       const voice: Record<number, number[]> = {};
       for (const [cid, users] of Object.entries(ev.voice)) voice[Number(cid)] = users;
-      return { ...state, online, voice };
+      const presence: Record<number, PresenceInfo> = {};
+      for (const id of ev.online) presence[id] = toPresence({ online: true });
+      for (const p of ev.presence ?? []) presence[p.user_id] = toPresence(p);
+      const voiceFlags: Record<number, VoiceFlags> = {};
+      for (const [uid, f] of Object.entries(ev.voice_flags ?? {})) voiceFlags[Number(uid)] = f;
+      return { ...state, online, presence, voice, voiceFlags };
     }
     case "presence":
-      return { ...state, online: { ...state.online, [ev.user_id]: ev.online } };
+      return {
+        ...state,
+        online: { ...state.online, [ev.user_id]: ev.online },
+        presence: { ...state.presence, [ev.user_id]: ev.online ? toPresence(ev) : OFFLINE },
+      };
     case "message_create": {
       const m = ev.message;
       const mine = state.session?.user.id === m.author.id;
@@ -213,7 +286,11 @@ function applyEvent(state: State, ev: ServerEvent, now: number): State {
       // the caller hung up before anyone answered: stop ringing
       const ringing = state.incomingCall;
       const stillRinging = ringing && (ringing.channelId !== ev.channel_id || ev.users.length > 0);
-      return { ...state, voice, incomingCall: stillRinging ? ringing : null };
+      // flags of people in this room are replaced by what the server says; others keep theirs
+      const voiceFlags = { ...state.voiceFlags };
+      for (const u of state.voice[ev.channel_id] ?? []) delete voiceFlags[u];
+      for (const [uid, f] of Object.entries(ev.flags ?? {})) voiceFlags[Number(uid)] = f;
+      return { ...state, voice, voiceFlags, incomingCall: stillRinging ? ringing : null };
     }
     case "call_ring":
       // never interrupt someone who is already in a call
@@ -238,6 +315,8 @@ function applyEvent(state: State, ev: ServerEvent, now: number): State {
     case "voice_error":
       return { ...state, notice: ev.message, myVoice: null };
     case "voice_signal":
+    case "pong":
+    case "friend_update":
       return state;
   }
 }
@@ -265,14 +344,13 @@ export function findUser(state: State, userId: number): User | undefined {
   return undefined;
 }
 
+/** Nickname if the person set one, otherwise their username. */
+export function displayName(u: Pick<User, "username" | "nickname">): string {
+  return u.nickname?.trim() || u.username;
+}
+
+/** Name to show for a user id (nickname first), using whatever the client already knows. */
 export function userName(state: State, userId: number): string {
-  for (const g of state.guilds) {
-    const u = g.members.find((m) => m.id === userId);
-    if (u) return u.username;
-  }
-  for (const d of state.dms) {
-    const u = d.members?.find((m) => m.id === userId);
-    if (u) return u.username;
-  }
-  return state.session?.user.id === userId ? state.session.user.username : `user ${userId}`;
+  const u = findUser(state, userId);
+  return u ? displayName(u) : `user ${userId}`;
 }

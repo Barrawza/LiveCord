@@ -111,10 +111,12 @@ describe("Store against a real server", () => {
   it("covers sign-in, guilds, realtime chat, unread, typing, presence, DMs, files, voice signalling and logout", async () => {
     const storageA = memStorage();
     const voices: Record<string, FakeVoice> = {};
+    const sounds: Record<string, number> = { a: 0, b: 0 };
     const mk = (name: string, storage = memStorage()) =>
       new Store({
         WebSocketImpl: WebSocket,
         storage,
+        messageSound: () => void (sounds[name] = (sounds[name] ?? 0) + 1),
         createVoice: (d) => (voices[name] = new FakeVoice(d)),
       });
     const a = mk("a", storageA);
@@ -185,6 +187,26 @@ describe("Store against a real server", () => {
     await waitFor(() => aState().messages[dm.id]?.some((m) => m.content === "psst"), "alice gets DM");
     expect(aState().unread[dm.id]).toBe(1);
 
+    // --- message sound plays for other people's messages, never for my own, and Do Not Disturb silences it
+    expect(sounds.a).toBeGreaterThan(0);
+    const beforeDnd = sounds.a;
+    a.setNotifyPrefs(true, true);
+    await b.sendMessage(dm.id, "quiet please");
+    await waitFor(() => aState().messages[dm.id]?.some((m) => m.content === "quiet please"), "alice gets the quiet message");
+    expect(sounds.a).toBe(beforeDnd);
+    a.setNotifyPrefs(false, false);
+    await b.sendMessage(dm.id, "sound is off");
+    await waitFor(() => aState().messages[dm.id]?.some((m) => m.content === "sound is off"), "alice gets the muted-sound message");
+    expect(sounds.a).toBe(beforeDnd);
+    a.setNotifyPrefs(true, false);
+    await b.sendMessage(dm.id, "sound is back");
+    await waitFor(() => sounds.a === beforeDnd + 1, "sound plays again after turning DND off");
+    // friends see the red dot while Do Not Disturb is on
+    a.setNotifyPrefs(true, true);
+    await waitFor(() => b.getState().presence[aliceId]?.dnd === true, "bob sees alice on Do Not Disturb");
+    a.setNotifyPrefs(true, false);
+    await waitFor(() => b.getState().presence[aliceId]?.dnd === false, "bob sees alice available again");
+
     // --- file upload and download round-trip
     const bytes = new Uint8Array([1, 2, 3, 250, 251, 252]);
     await a.sendMessage(general.id, "a file", new File([bytes], "note.bin", { type: "application/octet-stream" }));
@@ -198,6 +220,16 @@ describe("Store against a real server", () => {
     // a stranger cannot fetch it
     const eve = await new Api(`http://${base}`, "bogus").fileBlob(withFile.attachment!.id).catch((e) => e);
     expect(eve).toBeInstanceOf(ApiError);
+
+    // --- several photos in one message
+    await a.sendMessage(general.id, "three pics", [
+      new File([new Uint8Array([1])], "a.png", { type: "image/png" }),
+      new File([new Uint8Array([2])], "b.png", { type: "image/png" }),
+      new File([new Uint8Array([3])], "c.png", { type: "image/png" }),
+    ]);
+    const multi = await waitFor(() => b.getState().messages[general.id]?.find((m) => m.content === "three pics"), "bob gets the 3-photo message");
+    expect(multi.attachments?.map((x) => x.filename)).toEqual(["a.png", "b.png", "c.png"]);
+    expect(multi.attachment?.filename).toBe("a.png");
 
     // --- owner adds a channel; bob receives it live
     await a.createChannel(guild.id, "random", "text");
@@ -255,6 +287,15 @@ describe("Store against a real server", () => {
     a.toggleMute();
     expect(voices.a.muted).toBe(true);
     expect(aState().myVoice?.muted).toBe(true);
+    // everyone in the call sees that alice's microphone is muted
+    await waitFor(() => b.getState().voiceFlags[aliceId]?.muted === true, "bob sees alice muted");
+    a.toggleMute();
+    await waitFor(() => b.getState().voiceFlags[aliceId]?.muted === false, "bob sees alice unmuted");
+    a.toggleDeafen();
+    await waitFor(() => b.getState().voiceFlags[aliceId]?.deafened === true, "bob sees alice deafened");
+    a.toggleDeafen();
+    a.toggleMute();
+    await waitFor(() => b.getState().voiceFlags[aliceId]?.muted === true, "muted again");
     b.leaveVoice();
     await waitFor(() => aState().voice[voiceCh.id]?.length === 1, "roster shrinks after bob leaves");
     expect(voices.b.left).toBe(true);

@@ -7,6 +7,7 @@ import { findChannel, userName } from "../core/state";
 import { checkForUpdate, installUpdate, isDesktop, type UpdateInfo } from "../core/updater";
 import { store, useAppState } from "../hooks";
 import { UserAvatar } from "./common";
+import { CallStage } from "./CallStage";
 
 const useStyles = makeStyles({
   ring: {
@@ -96,13 +97,14 @@ export function CallBanner({ channelId }: { channelId: number }) {
   const state = useAppState();
   const users = state.voice[channelId] ?? [];
   const inCall = state.myVoice?.channelId === channelId;
-  if (users.length === 0 && !inCall) return null;
+  if (inCall) return <CallStage channelId={channelId} />;
+  if (users.length === 0) return null;
   return (
     <div className={s.banner} role="status" data-testid="call-banner">
       <Call24Filled />
       <div className={s.people}>
         {users.map((id) => (
-          <UserAvatar key={id} userId={id} name={userName(state, id)} size={28} speaking />
+          <UserAvatar key={id} userId={id} name={userName(state, id)} size={28} speaking={state.speaking.includes(id)} />
         ))}
         <Body1 style={{ marginLeft: 6 }}>{inCall ? "You are in this call" : "Call in progress"}</Body1>
       </div>

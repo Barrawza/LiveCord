@@ -1,5 +1,12 @@
-# Discord-lite — progress
-Updated: 2026-11-23
+# LiveCord — progress
+Updated: 2026-11-27
+
+## 0.4.0 (2026-11-27)
+Added: Discord-style call dock (bottom-left, under rail+sidebar), light-mode fix (panels are painted from the theme, not the OS Mica), whole-UI colour themes (+ custom hue), Go Live dialog (720p/1080p/1440p/source, 15/30/60 fps), message sound + Do Not Disturb (red dot for friends), soundboard (own clips <= 20 s, mixed into the call even while muted), mic-muted/deafened icons for everyone in the call, modern video player, photo grids (2 side by side, >4 grouped), in-app image viewer + large profile photo, stream full screen, 512 px avatars.
+Server: `dnd` + `voice_flags` WebSocket events, `flags` in `voice_state`, `message_attachments` table (`attachment_ids`, `attachments`; old `attachment` kept).
+Update fix: `publish-update.ps1` now signs the installer itself when no .sig exists; `build-windows.ps1` passes the key via TAURI_SIGNING_PRIVATE_KEY and signs explicitly as a fallback.
+Verified here (Linux): server 23 integration tests + clippy/fmt; client tsc, 72 vitest (incl. e2e vs real server), vite build, 37/37 two-user Chromium steps; Tauri shell cargo check/clippy/test (7 tests).
+NOT verified: Windows NSIS build, real update install, the signing fix on a real Windows PC, WebView2's own screen/window picker (still Windows' native picker; resolution/fps are applied as capture constraints), tray/autostart/game detection, real microphones.
 
 ## 0.2.0 (2026-11-23)
 Added: new Wii-remote-smile app icon; DM/group calls with ringing, profile photos, noise suppression (+ gate, mic test), emoji picker, GIF picker (Giphy via server key), restyle, signed auto-update (Tauri updater, server hosts /updates), config endpoint.
@@ -59,3 +66,9 @@ COMPLETE on Linux; REMAINING is Windows-only: run `build-windows.ps1` to compile
 
 ## Next step
 On the Windows PC: `.\build-windows.ps1`, then install the generated `*-setup.exe`, sign in against a running server, and test chat/voice/uninstall. Record results here.
+
+## v0.3.0 progress (DONE, verified on Linux only)
+- Server: 20 integration tests + unit test, clippy/fmt clean.
+- Client: tsc, 59 vitest, vite build, ui-smoke 32/32 (two real users: profiles, friends, ignore/block, search, video + drag-drop, themes, password, per-person mute, deafen, speaking ring, screen share with real video frames, greeting).
+- Tauri shell (tray, close-to-tray, autostart, game detection, opener, rename, 0.3.0): cargo check/clippy/test pass on Linux.
+- NOT verified: Windows build/NSIS, tray/autostart/game detection on Windows, getDisplayMedia picker in WebView2, real Giphy, idle/mobile in a real client, emoji issue from the real app.

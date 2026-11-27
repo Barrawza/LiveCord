@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Badge,
   Body1,
@@ -6,11 +6,6 @@ import {
   Caption1,
   Caption1Strong,
   Divider,
-  Menu,
-  MenuItem,
-  MenuList,
-  MenuPopover,
-  MenuTrigger,
   Subtitle2,
   Text,
   Tooltip,
@@ -26,24 +21,33 @@ import {
   Chat24Regular,
   NumberSymbol20Regular,
   PersonAdd24Regular,
-  Settings24Regular,
   Speaker220Regular,
   Call16Filled,
 } from "@fluentui/react-icons";
 import { chatTitle, dmPeer } from "../core/format";
-import { findChannel, userName, type State } from "../core/state";
+import { displayName, findChannel, userName, type State } from "../core/state";
+import { detectGame } from "../core/desktop";
+import { isDesktop } from "../core/updater";
 import type { Channel, Guild } from "../core/types";
-import { store, useAppState } from "../hooks";
+import { openProfile, store, useAppState, usePrefs } from "../hooks";
 import { ChatView } from "./ChatView";
 import { UserAvatar } from "./common";
 import { CallBanner, IncomingCall, UpdateBanner } from "./CallUi";
 import { SettingsDialog } from "./SettingsDialog";
+import { FriendsDialog } from "./FriendsDialog";
+import { ProfileHost } from "./ProfileDialog";
 import { AddChannelDialog, AddServerDialog, InviteDialog, NewChatDialog } from "./Dialogs";
-import { VoiceBar, VoiceChannelView } from "./VoicePanel";
+import { VoiceChannelView } from "./VoicePanel";
+import { CallDock } from "./CallDock";
+import { Lightbox } from "./Lightbox";
+import { MicOff16Filled } from "@fluentui/react-icons";
 
 const useStyles = makeStyles({
   root: { display: "flex", height: "100%", minWidth: 0 },
+  left: { width: "312px", flexShrink: 0, display: "flex", flexDirection: "column", minHeight: 0, backgroundColor: "var(--lc-side)" },
+  leftTop: { flex: 1, display: "flex", minHeight: 0 },
   rail: {
+    backgroundColor: "var(--lc-rail)",
     width: "64px",
     flexShrink: 0,
     display: "flex",
@@ -72,7 +76,7 @@ const useStyles = makeStyles({
     ":hover": { backgroundImage: "linear-gradient(135deg, #8d82f6, #6a5ee0)" },
   },
   railBadge: { position: "absolute", right: "-2px", bottom: "-2px" },
-  sidebar: { width: "248px", flexShrink: 0, display: "flex", flexDirection: "column", minHeight: 0 },
+  sidebar: { width: "248px", flexShrink: 0, display: "flex", flexDirection: "column", minHeight: 0, backgroundColor: "var(--lc-side)" },
   sidebarHeader: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 12px 10px 16px", minHeight: "52px" },
   scroll: { flex: 1, overflowY: "auto", padding: "0 8px" },
   section: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 8px 4px", color: tokens.colorNeutralForeground3 },
@@ -193,7 +197,8 @@ function GuildSidebar({ guild, onAddChannel, onInvite }: { guild: Guild; onAddCh
             {(state.voice[c.id] ?? []).map((uid) => (
               <div className={s.voiceUser} key={uid} data-testid="voice-user">
                 <UserAvatar userId={uid} name={userName(state, uid)} size={24} />
-                <Caption1 truncate wrap={false}>{userName(state, uid)}</Caption1>
+                <Caption1 truncate wrap={false} style={{ flex: 1 }}>{userName(state, uid)}</Caption1>
+                {state.voiceFlags[uid]?.muted && <MicOff16Filled style={{ color: tokens.colorPaletteRedForeground1 }} aria-label="Muted" data-testid="muted-icon" />}
               </div>
             ))}
           </div>
@@ -226,7 +231,10 @@ function DmSidebar({ onNewChat }: { onNewChat: () => void }) {
           return (
             <button key={c.id} className={mergeClasses(s.chan, selected === c.id && s.chanActive)} onClick={() => void store.selectChannel({ kind: "dm", channelId: c.id })} aria-current={selected === c.id ? "page" : undefined}>
               <UserAvatar userId={peer?.id} name={title} online={peer ? (state.online[peer.id] ?? false) : undefined} size={28} />
-              <span className={s.chanName}>{title}</span>
+              <span className={s.chanName}>
+                {title}
+                {peer && state.presence[peer.id]?.activity ? <Caption1 block>Playing {state.presence[peer.id]?.activity}</Caption1> : null}
+              </span>
               {(state.voice[c.id]?.length ?? 0) > 0 && <Call16Filled style={{ color: tokens.colorPaletteGreenForeground1 }} aria-label="Call in progress" />}
               {c.kind === "group" && <Caption1>{c.members?.length}</Caption1>}
               {state.unread[c.id] ? <Badge size="small" color="danger">{state.unread[c.id]}</Badge> : null}
@@ -246,6 +254,32 @@ export function Shell() {
   const [invite, setInvite] = useState(false);
   const [newChat, setNewChat] = useState(false);
   const [settings, setSettings] = useState(false);
+  const [friendsOpen, setFriendsOpen] = useState(false);
+  const prefs = usePrefs();
+
+  // message sound / Do Not Disturb live in the preferences; the store applies them
+  useEffect(() => {
+    store.setNotifyPrefs(prefs.messageSound, prefs.dnd);
+  }, [prefs.messageSound, prefs.dnd]);
+
+  // Desktop app: tell friends which game is running (checked every 30 s; off by the "Show the game I'm playing" switch)
+  useEffect(() => {
+    if (!isDesktop() || !prefs.showGame) {
+      store.setActivity(null);
+      return;
+    }
+    let alive = true;
+    const tick = async () => {
+      const game = await detectGame();
+      if (alive) store.setActivity(game);
+    };
+    void tick();
+    const id = setInterval(() => void tick(), 30_000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [prefs.showGame]);
 
   const me = state.session?.user;
   const sel = state.selection;
@@ -257,7 +291,7 @@ export function Shell() {
   let content: React.ReactNode = (
     <div className={s.placeholder}>
       <div>
-        <Subtitle2 block>Welcome{me ? `, ${me.username}` : ""}</Subtitle2>
+        <Subtitle2 block>Welcome{me ? `, ${displayName(me)}` : ""}</Subtitle2>
         <Body1>{sel?.kind === "dm" ? "Pick a conversation or start a new one." : "Create a server or join one with an invite code using the + button."}</Body1>
       </div>
     </div>
@@ -275,6 +309,8 @@ export function Shell() {
 
   return (
     <div className={s.root}>
+      <div className={s.left}>
+      <div className={s.leftTop}>
       <nav className={s.rail} aria-label="Servers">
         <RailButton label="Direct messages" active={sel?.kind === "dm"} onClick={() => void store.showDms()} unread={dmUnread}>
           <Chat24Regular />
@@ -298,26 +334,10 @@ export function Shell() {
         ) : (
           <div className={s.scroll} />
         )}
-        <VoiceBar />
-        <div className={s.account}>
-          {me && <UserAvatar userId={me.id} name={me.username} online={state.connection === "open"} />}
-          <div style={{ flex: 1, minWidth: 0, cursor: "pointer" }} onClick={() => setSettings(true)} title="Open settings">
-            <Text weight="semibold" block truncate wrap={false}>{me?.username}</Text>
-            <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>{state.connection === "open" ? "Connected" : "Offline"}</Caption1>
-          </div>
-          <Menu>
-            <MenuTrigger disableButtonEnhancement>
-              <Button appearance="subtle" icon={<Settings24Regular />} aria-label="Settings and account" />
-            </MenuTrigger>
-            <MenuPopover>
-              <MenuList>
-                <MenuItem onClick={() => setSettings(true)}>Settings</MenuItem>
-                <MenuItem onClick={() => void store.logout()}>Sign out</MenuItem>
-              </MenuList>
-            </MenuPopover>
-          </Menu>
-        </div>
       </aside>
+      </div>
+      <CallDock onSettings={() => setSettings(true)} onFriends={() => setFriendsOpen(true)} />
+      </div>
 
       <main className={s.main}>
         <UpdateBanner />
@@ -329,7 +349,7 @@ export function Shell() {
           </div>
         )}
         <div className={s.topbar}>
-          <Subtitle2 as="h1" truncate wrap={false} style={{ margin: 0, flex: 1 }}>{title || "Discord Lite"}</Subtitle2>
+          <Subtitle2 as="h1" truncate wrap={false} style={{ margin: 0, flex: 1 }}>{title || "LiveCord"}</Subtitle2>
           {channel && (channel.kind === "dm" || channel.kind === "group") && (
             state.myVoice?.channelId === channel.id ? (
               <Tooltip content="Leave call" relationship="label">
@@ -351,12 +371,15 @@ export function Shell() {
                 MEMBERS — {guild.members.length}
               </Caption1Strong>
               {[...guild.members]
-                .sort((a, b) => Number(state.online[b.id] ?? false) - Number(state.online[a.id] ?? false) || a.username.localeCompare(b.username))
+                .sort((a, b) => Number(state.online[b.id] ?? false) - Number(state.online[a.id] ?? false) || displayName(a).localeCompare(displayName(b)))
                 .map((m) => (
-                  <div className={s.member} key={m.id}>
-                    <UserAvatar userId={m.id} name={m.username} online={m.id === me?.id ? state.connection === "open" : (state.online[m.id] ?? false)} />
-                    <Text truncate wrap={false}>{m.username}</Text>
-                  </div>
+                  <button className={s.member} key={m.id} onClick={() => openProfile(m.id)} aria-label={`Open profile of ${displayName(m)}`} style={{ background: "none", border: "none", color: "inherit", font: "inherit", textAlign: "left", cursor: "pointer" }}>
+                    <UserAvatar userId={m.id} name={displayName(m)} online={m.id === me?.id ? state.connection === "open" : (state.online[m.id] ?? false)} />
+                    <span style={{ minWidth: 0 }}>
+                      <Text block truncate wrap={false}>{displayName(m)}</Text>
+                      {state.presence[m.id]?.activity && state.online[m.id] ? <Caption1 block truncate>Playing {state.presence[m.id]?.activity}</Caption1> : null}
+                    </span>
+                  </button>
                 ))}
             </aside>
           )}
@@ -368,7 +391,10 @@ export function Shell() {
       {guild && <InviteDialog open={invite} guildId={guild.id} onClose={() => setInvite(false)} />}
       <NewChatDialog open={newChat} onClose={() => setNewChat(false)} />
       <SettingsDialog open={settings} onClose={() => setSettings(false)} />
+      <FriendsDialog open={friendsOpen} onClose={() => setFriendsOpen(false)} />
+      <ProfileHost />
       <IncomingCall />
+      <Lightbox />
     </div>
   );
 }

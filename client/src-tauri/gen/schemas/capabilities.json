@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Main window: core defaults only (no filesystem, shell or HTTP plugin access).","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Main window: core defaults only (no filesystem, shell or HTTP plugin access).","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-set-fullscreen"]}}

@@ -11,6 +11,7 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
+const PASSWORD = "password123";
 const SERVER_PORT = 18081;
 const UI_PORT = 4173;
 const SERVER = `http://127.0.0.1:${SERVER_PORT}`;
@@ -51,7 +52,8 @@ async function step(name, fn) {
     console.log(`PASS  ${name}`);
   } catch (e) {
     results.push({ name, ok: false, error: String(e.message ?? e).split("\n")[0] });
-    console.log(`FAIL  ${name}\n      ${String(e.message ?? e).split("\n")[0]}`);
+    const where = String(e.stack ?? "").split("\n").find((l) => l.includes("ui-smoke.mjs")) ?? "";
+    console.log(`FAIL  ${name}\n      ${String(e.message ?? e).split("\n").slice(0, 3).join("\n      ")}\n      at ${where.trim()}`);
   }
 }
 
@@ -89,6 +91,35 @@ async function main() {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, permissions: ["microphone"] });
     await ctx.addInitScript(() => {
       window.__pcs = [];
+      window.__audios = [];
+      // headless Chromium has no screen picker: hand out a moving canvas instead (the WebRTC path is the real one)
+      navigator.mediaDevices.getDisplayMedia = async (opts) => {
+        (window.__displayCalls ||= []).push(JSON.parse(JSON.stringify(opts)));
+        const c = document.createElement("canvas");
+        c.width = 320;
+        c.height = 180;
+        const g = c.getContext("2d");
+        let n = 0;
+        setInterval(() => {
+          g.fillStyle = `hsl(${(n += 15) % 360} 80% 50%)`;
+          g.fillRect(0, 0, 320, 180);
+        }, 50);
+        return c.captureStream(20);
+      };
+      // count synthesised sounds (message pop, ringtone) so tests can tell whether one played
+      window.__beeps = 0;
+      const origOsc = AudioContext.prototype.createOscillator;
+      AudioContext.prototype.createOscillator = function (...a) {
+        window.__beeps++;
+        return origOsc.apply(this, a);
+      };
+      const OrigAudio = window.Audio;
+      window.Audio = class extends OrigAudio {
+        constructor(...a) {
+          super(...a);
+          window.__audios.push(this);
+        }
+      };
       const Orig = window.RTCPeerConnection;
       window.RTCPeerConnection = class extends Orig {
         constructor(...a) {
@@ -190,7 +221,7 @@ async function main() {
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
       "base64",
     );
-    await alice.locator('input[type="file"]').setInputFiles({ name: "pixel.png", mimeType: "image/png", buffer: png });
+    await alice.locator('[data-testid="file-input"]').setInputFiles({ name: "pixel.png", mimeType: "image/png", buffer: png });
     await alice.getByText("pixel.png (").waitFor();
     await alice.getByRole("button", { name: "Send message" }).click();
     const img = bob.getByRole("img", { name: "pixel.png" });
@@ -201,7 +232,7 @@ async function main() {
 
   await step("non-image file shows as a downloadable card and downloads intact", async () => {
     await alice
-      .locator('input[type="file"]')
+      .locator('[data-testid="file-input"]')
       .setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("secret notes 123") });
     await alice.getByRole("button", { name: "Send message" }).click();
     await bob.getByRole("log").getByText("notes.txt", { exact: true }).waitFor({ timeout: 8000 });
@@ -216,7 +247,7 @@ async function main() {
 
   await step("oversized file is rejected in the UI with a clear message", async () => {
     await alice
-      .locator('input[type="file"]')
+      .locator('[data-testid="file-input"]')
       .setInputFiles({ name: "huge.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(26 * 1024 * 1024) });
     await alice.getByRole("alert").getByText(/limit is 25\.0 MB/).waitFor({ timeout: 5000 });
     await alice.getByRole("button", { name: "Dismiss" }).click();
@@ -237,14 +268,14 @@ async function main() {
     // alice is on the server view: DM rail button gets a badge
     await alice.getByRole("button", { name: "Direct messages" }).getByText("1").waitFor({ timeout: 5000 });
     await alice.getByRole("button", { name: "Direct messages" }).click();
-    await alice.getByRole("button", { name: /bob/ }).click();
+    await alice.getByRole("navigation", { name: "Direct messages" }).or(alice.locator("aside[aria-label=Channels]")).getByRole("button", { name: /bob/ }).click();
     await alice.getByRole("log").getByText("private hello", { exact: true }).waitFor({ timeout: 5000 });
   });
 
   await step("emoji picker inserts an emoji and it reaches the other user", async () => {
     await alice.getByRole("button", { name: "Emoji" }).click();
-    const picker = alice.locator("emoji-picker");
-    const first = picker.locator(".tabpanel button.emoji").first();
+    const picker = alice.getByTestId("emoji-picker");
+    const first = picker.locator("button.emoji").first();
     await first.waitFor({ timeout: 8000 });
     await first.click();
     // the picker reports the click asynchronously (it looks the emoji up in its database first)
@@ -317,7 +348,7 @@ async function main() {
     await alice.getByRole("switch", { name: "Noise suppression" }).click();
     await alice.getByRole("button", { name: "Stop test" }).click();
     await alice.getByRole("button", { name: "Done" }).click();
-    const saved = await alice.evaluate(() => JSON.parse(localStorage.getItem("discordlite.audio") ?? "{}"));
+    const saved = await alice.evaluate(() => JSON.parse(localStorage.getItem("livecord.audio") ?? "{}"));
     if (saved.noiseSuppression !== false) throw new Error(`setting not saved: ${JSON.stringify(saved)}`);
   });
 
@@ -329,7 +360,25 @@ async function main() {
     await alice.getByRole("button", { name: "Accept call" }).click();
     await alice.getByRole("status", { name: "Voice connected" }).waitFor({ timeout: 8000 });
     await alice.getByTestId("incoming-call").waitFor({ state: "detached", timeout: 3000 });
-    for (const p of [alice, bob]) await p.getByTestId("call-banner").getByText("You are in this call").waitFor({ timeout: 5000 });
+    for (const p of [alice, bob]) await p.getByTestId("call-stage").waitFor({ timeout: 5000 });
+    for (const p of [alice, bob]) await p.getByTestId("call-tile").nth(1).waitFor({ timeout: 5000 });
+    // call length + ping are shown
+    await alice.getByTestId("call-timer").waitFor();
+    await alice.getByTestId("call-ping").getByText(/\d+ ms/).waitFor({ timeout: 8000 });
+    // mute / unmute another person for myself: the remote <audio> element really gets muted
+    const remoteMuted = () => alice.evaluate(() => window.__audios.some((a) => a.srcObject && a.muted));
+    await alice.getByRole("button", { name: "Mute bob" }).click();
+    await alice.getByRole("button", { name: "Unmute bob" }).waitFor();
+    if (!(await remoteMuted())) throw new Error("bob's audio was not muted on alice's side");
+    await alice.getByRole("button", { name: "Unmute bob" }).click();
+    await alice.getByRole("button", { name: "Mute bob" }).waitFor();
+    if (await remoteMuted()) throw new Error("bob's audio stayed muted after unmuting");
+    // deafen mutes everybody and the microphone, un-deafen restores
+    await alice.getByTestId("dock-deafen").click();
+    await alice.getByRole("button", { name: "Unmute microphone" }).first().waitFor();
+    if (!(await remoteMuted())) throw new Error("deafen did not silence the call");
+    await alice.getByTestId("dock-deafen").click();
+    await alice.getByRole("button", { name: "Mute microphone" }).first().waitFor();
     for (const [who, p] of [["alice", alice], ["bob", bob]]) {
       await p.waitForFunction(
         async () => {
@@ -346,6 +395,24 @@ async function main() {
         throw new Error(`${who} never received call audio`);
       });
     }
+    // the green ring follows whoever is really talking (the fake microphone beeps)
+    await alice.waitForFunction(() => document.querySelectorAll('[data-testid="call-tile"] [data-speaking="true"]').length > 0, null, { timeout: 15000 }).catch(() => {
+      throw new Error("nobody ever got the green speaking ring");
+    });
+    // screen share: alice shares, bob receives live video, alice stops and it disappears
+    await alice.getByTestId("dock-share").click();
+    await alice.getByRole("dialog", { name: "Go Live" }).waitFor();
+    await alice.getByTestId("golive-start").click();
+    await alice.getByTestId("screen-self").waitFor({ timeout: 8000 });
+    await bob.getByTestId("screen-remote").waitFor({ timeout: 15000 });
+    await bob.waitForFunction(() => {
+      const v = document.querySelector('[data-testid="screen-remote"]');
+      return v && v.videoWidth > 0;
+    }, null, { timeout: 15000 }).catch(() => {
+      throw new Error("bob never received video frames of the shared screen");
+    });
+    await alice.getByTestId("dock-share").click();
+    await bob.getByTestId("screen-remote").waitFor({ state: "detached", timeout: 10000 });
     await bob.getByRole("button", { name: "Leave call" }).first().click();
     await bob.getByRole("status", { name: "Voice connected" }).waitFor({ state: "detached", timeout: 5000 });
     await alice.getByRole("button", { name: "Leave voice channel" }).click();
@@ -401,9 +468,9 @@ async function main() {
   });
 
   await step("mute toggles and leaving voice clears the roster", async () => {
-    const mute = alice.getByRole("button", { name: "Mute microphone" });
+    const mute = alice.getByRole("button", { name: "Mute microphone" }).first();
     await mute.click();
-    await alice.getByRole("button", { name: "Unmute microphone" }).waitFor();
+    await alice.getByRole("button", { name: "Unmute microphone" }).first().waitFor();
     await alice.getByRole("button", { name: "Leave voice channel" }).click();
     await alice.getByRole("status", { name: "Voice connected" }).waitFor({ state: "detached", timeout: 5000 });
     await bob.waitForFunction(
@@ -415,9 +482,378 @@ async function main() {
 
   await bob.screenshot({ path: join(shots, "02-bob-voice.png") });
 
+  // ---------------------------------------------------------------- v0.3.0 features
+  await step("profile: nickname, bio and a connection are saved and bob sees them", async () => {
+    await alice.getByRole("button", { name: "Settings and account" }).click();
+    await alice.getByRole("menuitem", { name: "My profile" }).click();
+    await alice.getByRole("button", { name: "Edit profile" }).click();
+    await alice.getByLabel("Nickname").fill("Ally");
+    await alice.getByLabel("About me").fill("I like retro consoles");
+    await alice.getByRole("button", { name: "Add a connection" }).click();
+    await alice.getByLabel("Connection 1 type").selectOption("github");
+    await alice.getByLabel("Connection 1 name").fill("octocat");
+    await alice.getByRole("button", { name: "Save profile" }).click();
+    await alice.getByTestId("profile-name").getByText("Ally").waitFor({ timeout: 5000 });
+    await alice.getByRole("button", { name: "Close" }).click();
+    // bob looks at alice's profile from the member list
+    await bob.getByRole("button", { name: "Open profile of Ally" }).click();
+    await bob.getByTestId("profile-name").getByText("Ally").waitFor({ timeout: 8000 });
+    await bob.getByTestId("profile-bio").getByText("I like retro consoles").waitFor();
+    await bob.getByTestId("profile-connections").getByText("octocat").waitFor();
+    await bob.screenshot({ path: join(shots, "03-profile.png") });
+  });
+
+  await step("friends: bob sends a request, alice accepts it, both are friends", async () => {
+    await bob.getByRole("button", { name: "Add friend" }).click();
+    await bob.getByText("Friend request sent.").waitFor({ timeout: 5000 });
+    await bob.getByRole("button", { name: "Close" }).click();
+    await alice.getByRole("button", { name: "Settings and account" }).click();
+    await alice.getByRole("menuitem", { name: "Friends" }).click();
+    await alice.getByRole("tab", { name: /Requests \(1\)/ }).waitFor({ timeout: 8000 });
+    await alice.getByRole("tab", { name: /Requests/ }).click();
+    await alice.getByRole("button", { name: "Accept" }).click();
+    await alice.getByRole("tab", { name: /All \(1\)/ }).waitFor({ timeout: 5000 });
+    await alice.getByRole("button", { name: "Close" }).click();
+    await bob.getByRole("button", { name: "Open profile of Ally" }).click();
+    await bob.getByRole("button", { name: "Remove friend" }).waitFor({ timeout: 8000 });
+    await bob.getByRole("button", { name: "Close" }).click();
+  });
+
+  await step("ignore hides someone's messages on this PC; block and unblock work", async () => {
+    await alice.getByRole("button", { name: /general/ }).first().click();
+    await alice.getByRole("log").getByText("hi alice, bob here", { exact: true }).waitFor({ timeout: 5000 });
+    await alice.getByRole("log").getByRole("button", { name: /Open profile of bob/ }).first().click();
+    await alice.getByRole("button", { name: "Ignore", exact: true }).click();
+    await alice.getByRole("button", { name: "Close" }).click();
+    await alice.getByRole("log").getByText("hi alice, bob here", { exact: true }).waitFor({ state: "detached", timeout: 5000 });
+    await alice.getByRole("button", { name: "Open profile of bob" }).click();
+    await alice.getByRole("button", { name: "Stop ignoring" }).click();
+    await alice.getByRole("button", { name: "Block", exact: true }).click();
+    await alice.getByRole("button", { name: "Unblock" }).waitFor({ timeout: 5000 });
+    await alice.getByRole("button", { name: "Unblock" }).click();
+    await alice.getByRole("button", { name: "Block", exact: true }).waitFor({ timeout: 5000 });
+    await alice.getByRole("button", { name: "Close" }).click();
+    await alice.getByRole("log").getByText("hi alice, bob here", { exact: true }).waitFor({ timeout: 5000 });
+  });
+
+  await step("message search finds matches and escapes wildcards", async () => {
+    await alice.getByRole("button", { name: "Search messages" }).click();
+    await alice.getByLabel("Search text").fill("bob here");
+    await alice.getByRole("button", { name: "Run search" }).click();
+    await alice.getByTestId("search-hit").getByText("hi alice, bob here").waitFor({ timeout: 5000 });
+    await alice.getByLabel("Search text").fill("zzzz-nothing");
+    await alice.getByRole("button", { name: "Run search" }).click();
+    await alice.getByText("No messages found.").waitFor({ timeout: 5000 });
+    await alice.getByRole("button", { name: "Search messages", pressed: true }).click();
+  });
+
+  await step("a video attaches, uploads and plays inline; dragging a file onto the chat attaches it", async () => {
+    const mp4 = Buffer.alloc(2048);
+    mp4.write("ftyp", 4);
+    await alice.getByTestId("video-input").setInputFiles({ name: "clip.mp4", mimeType: "video/mp4", buffer: mp4 });
+    await alice.getByRole("button", { name: "Send message" }).click();
+    await bob.getByRole("button", { name: /general/ }).first().click();
+    await bob.getByTestId("video-attachment").first().waitFor({ timeout: 8000 });
+    // drag & drop: a real drop event carrying a file
+    await alice.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(["dropped content"], "dropped.txt", { type: "text/plain" }));
+      const target = document.querySelector("section[aria-label='general']");
+      for (const type of ["dragenter", "dragover", "drop"]) {
+        target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
+      }
+    });
+    await alice.getByText(/dropped\.txt \(/).waitFor({ timeout: 5000 });
+    await alice.getByRole("button", { name: "Send message" }).click();
+    await bob.getByText("dropped.txt").first().waitFor({ timeout: 8000 });
+  });
+
+  await step("settings: theme and accent change the whole app; password can be changed", async () => {
+    await alice.getByRole("button", { name: "Settings and account" }).click();
+    await alice.getByRole("menuitem", { name: "Settings" }).click();
+    await alice.getByRole("tab", { name: "Appearance" }).click();
+    await alice.getByLabel("Theme", { exact: true }).selectOption("light");
+    await alice.waitForFunction(() => document.documentElement.style.colorScheme === "light");
+    // light mode must be light everywhere: the server rail and the channel list used to stay dark
+    const lum = (sel) =>
+      alice.evaluate((q) => {
+        const m = getComputedStyle(document.querySelector(q)).backgroundColor.match(/\d+(\.\d+)?/g).map(Number);
+        return (0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]) / 255;
+      }, sel);
+    for (const q of ["nav[aria-label=Servers]", "aside[aria-label=Channels]"]) {
+      if ((await lum(q)) < 0.7) throw new Error(`${q} is still dark in light mode`);
+    }
+    await alice.screenshot({ path: join(shots, "05-light.png") });
+    await alice.getByLabel("Theme", { exact: true }).selectOption("dark");
+    for (const q of ["nav[aria-label=Servers]", "aside[aria-label=Channels]"]) {
+      if ((await lum(q)) > 0.2) throw new Error(`${q} is not dark in dark mode`);
+    }
+    await alice.waitForFunction(() => document.documentElement.style.colorScheme === "dark");
+    const before = await alice.evaluate(() => getComputedStyle(document.querySelector(".fui-FluentProvider")).getPropertyValue("--colorBrandBackground"));
+    await alice.getByRole("radio", { name: "Teal" }).click();
+    const after = await alice.evaluate(() => getComputedStyle(document.querySelector(".fui-FluentProvider")).getPropertyValue("--colorBrandBackground"));
+    if (before === after) throw new Error("accent colour did not change");
+    // the colour theme tints the whole interface (panels and background), not only the buttons
+    const side = () => alice.evaluate(() => getComputedStyle(document.querySelector("aside[aria-label=Channels]")).backgroundColor);
+    const sideBefore = await side();
+    await alice.getByRole("radio", { name: "Custom" }).click();
+    await alice.getByLabel("Custom colour").waitFor();
+    if ((await side()) === sideBefore) throw new Error("the panels did not change colour with the theme");
+    await alice.screenshot({ path: join(shots, "06-custom-theme.png") });
+    await alice.getByLabel("Theme", { exact: true }).selectOption("system");
+    await alice.getByRole("radio", { name: "Violet" }).click();
+    await alice.screenshot({ path: join(shots, "04-settings.png") });
+    // password
+    await alice.getByRole("tab", { name: "Account" }).click();
+    await alice.getByLabel("Current password").fill("wrong-password");
+    await alice.getByLabel("New password", { exact: true }).fill("a-new-password-1");
+    await alice.getByLabel("Repeat new password").fill("a-new-password-1");
+    await alice.getByRole("button", { name: "Change password" }).last().click();
+    await alice.getByText(/incorrect|wrong|invalid/i).first().waitFor({ timeout: 5000 });
+    await alice.getByLabel("Current password").fill(PASSWORD);
+    await alice.getByRole("button", { name: "Change password" }).last().click();
+    await alice.getByText("Password changed.").waitFor({ timeout: 8000 });
+    await alice.getByLabel("Current password").fill("a-new-password-1");
+    await alice.getByLabel("New password", { exact: true }).fill(PASSWORD);
+    await alice.getByLabel("Repeat new password").fill(PASSWORD);
+    await alice.getByRole("button", { name: "Change password" }).last().click();
+    await alice.getByText("Password changed.").waitFor({ timeout: 8000 });
+    await alice.getByRole("button", { name: "Done" }).click();
+  });
+
+
+  // ---------------------------------------------------------------- v0.4.0 features
+  const PIXEL = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const wav = (seconds, freq, amp = 0.9, rate = 8000) => {
+    const n = Math.round(seconds * rate);
+    const b = Buffer.alloc(44 + n * 2);
+    b.write("RIFF", 0);
+    b.writeUInt32LE(36 + n * 2, 4);
+    b.write("WAVEfmt ", 8);
+    b.writeUInt32LE(16, 16);
+    b.writeUInt16LE(1, 20);
+    b.writeUInt16LE(1, 22);
+    b.writeUInt32LE(rate, 24);
+    b.writeUInt32LE(rate * 2, 28);
+    b.writeUInt16LE(2, 32);
+    b.writeUInt16LE(16, 34);
+    b.write("data", 36);
+    b.writeUInt32LE(n * 2, 40);
+    for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(Math.sin((2 * Math.PI * freq * i) / rate) * amp * 32767), 44 + i * 2);
+    return b;
+  };
+  const gotoGeneral = async (p) => {
+    await p.getByRole("button", { name: /Team/ }).first().click();
+    await p.getByRole("button", { name: /^general/ }).first().click();
+  };
+
+  await step("photos: two side by side, more than four grouped, click opens the in-app viewer", async () => {
+    await gotoGeneral(alice);
+    await gotoGeneral(bob);
+    const pics = (n, prefix) => Array.from({ length: n }, (_, i) => ({ name: `${prefix}${i}.png`, mimeType: "image/png", buffer: PIXEL }));
+    await alice.getByTestId("photo-input").setInputFiles(pics(2, "pair"));
+    await alice.getByTestId("attachment-chips").waitFor();
+    await alice.getByRole("button", { name: "Send message" }).click();
+    const pair = bob.locator('[data-testid="photo-grid"][data-count="2"]').last();
+    await pair.waitFor({ timeout: 8000 });
+    const boxes = await pair.getByTestId("grid-photo").evaluateAll((els) => els.map((e) => e.getBoundingClientRect().toJSON()));
+    if (boxes.length !== 2 || Math.abs(boxes[0].top - boxes[1].top) > 1 || boxes[1].left <= boxes[0].left) throw new Error(`two photos are not side by side: ${JSON.stringify(boxes)}`);
+
+    await alice.getByTestId("photo-input").setInputFiles(pics(6, "many"));
+    await alice.getByRole("button", { name: "Send message" }).click();
+    const group = bob.locator('[data-testid="photo-grid"][data-count="6"]').last();
+    await group.waitFor({ timeout: 10000 });
+    if ((await group.getByTestId("grid-photo").count()) !== 4) throw new Error("a group of six should show four tiles");
+    await group.getByText("+2").waitFor();
+    await bob.screenshot({ path: join(shots, "07-photo-grid.png") });
+
+    // clicking a photo opens the viewer inside the app: no new window or tab, arrows move through all six
+    const before = bob.context().pages().length;
+    await group.getByTestId("grid-photo").first().click();
+    await bob.getByTestId("lightbox").waitFor();
+    if (bob.context().pages().length !== before) throw new Error("the photo opened in a new browser window");
+    if (!(await bob.getByTestId("lightbox-image").evaluate((el) => el.complete && el.naturalWidth === 1))) throw new Error("viewer image did not load");
+    await bob.getByText("1 / 6").waitFor();
+    await bob.getByRole("button", { name: "Next photo" }).click();
+    await bob.getByText("2 / 6").waitFor();
+    await bob.keyboard.press("Escape");
+    await bob.getByTestId("lightbox").waitFor({ state: "detached" });
+    // a single photo opens too
+    await bob.getByTestId("chat-image").first().click();
+    await bob.getByTestId("lightbox").waitFor();
+    await bob.getByTestId("lightbox-close").click();
+    await bob.getByTestId("lightbox").waitFor({ state: "detached" });
+  });
+
+  await step("profile: clicking someone's photo opens it large in the app", async () => {
+    // alice has a photo (set in the earlier step); bob opens her profile from her name in the chat
+    await bob.getByRole("button", { name: "Open profile of Ally" }).first().click();
+    const zoom = bob.getByTestId("avatar-zoom").first();
+    await zoom.waitFor({ timeout: 8000 });
+    await zoom.click();
+    await bob.getByTestId("lightbox").waitFor();
+    const src = await bob.getByTestId("lightbox-image").getAttribute("src");
+    if (!/\/avatar\?/.test(src ?? "")) throw new Error(`viewer shows ${src}`);
+    await bob.screenshot({ path: join(shots, "08-profile-photo.png") });
+    await bob.keyboard.press("Escape");
+    await bob.getByTestId("lightbox").waitFor({ state: "detached" });
+    await bob.keyboard.press("Escape");
+  });
+
+  await step("video: modern in-app player with controls, seek, speed and full screen", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const out = join(dataDir, "clip.webm");
+    const ff = spawnSync("ffmpeg", ["-y", "-f", "lavfi", "-i", "testsrc=duration=3:size=320x180:rate=15", "-c:v", "libvpx", "-b:v", "200k", out], { stdio: "ignore" });
+    if (ff.status !== 0) {
+      console.log("      (ffmpeg not available: only checking that the player renders)");
+    }
+    const { readFileSync, existsSync } = await import("node:fs");
+    const buffer = existsSync(out) ? readFileSync(out) : Buffer.alloc(2048);
+    await alice.getByTestId("video-input").setInputFiles({ name: "real.webm", mimeType: "video/webm", buffer });
+    await alice.getByRole("button", { name: "Send message" }).click();
+    const player = bob.getByTestId("video-player").last();
+    await player.waitFor({ timeout: 10000 });
+    await player.getByTestId("video-controls").waitFor();
+    await player.getByRole("button", { name: "Full screen" }).waitFor();
+    if (ff.status !== 0) return;
+    const video = player.getByTestId("video-attachment");
+    await bob.waitForFunction(() => [...document.querySelectorAll('[data-testid="video-attachment"]')].at(-1)?.readyState >= 1, null, { timeout: 10000 });
+    await player.getByRole("button", { name: "Play", exact: true }).click();
+    await bob.waitForFunction(() => [...document.querySelectorAll('[data-testid="video-attachment"]')].at(-1)?.currentTime > 0.2, null, { timeout: 8000 });
+    await player.getByRole("button", { name: "Pause", exact: true }).click();
+    await player.getByLabel("Seek").evaluate((el) => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      set.call(el, "2");
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await bob.waitForFunction(() => [...document.querySelectorAll('[data-testid="video-attachment"]')].at(-1)?.currentTime >= 1.9, null, { timeout: 5000 });
+    await player.getByRole("button", { name: "Playback speed" }).click();
+    await bob.getByRole("menuitem", { name: /^2×/ }).click();
+    if ((await video.evaluate((v) => v.playbackRate)) !== 2) throw new Error("speed did not change");
+    await player.getByRole("button", { name: "Full screen" }).click();
+    await bob.waitForFunction(() => document.fullscreenElement?.getAttribute("data-testid") === "video-player", null, { timeout: 5000 });
+    await bob.screenshot({ path: join(shots, "09-video-fullscreen.png") });
+    await bob.evaluate(() => document.exitFullscreen()); // headless Chromium ignores Esc for full screen
+    await bob.waitForFunction(() => !document.fullscreenElement, null, { timeout: 5000 });
+  });
+
+  await step("message sound plays for incoming messages and Do Not Disturb silences it", async () => {
+    const beeps = (p) => p.evaluate(() => window.__beeps);
+    const say = async (text) => {
+      await bob.getByLabel(/^Message /).fill(text);
+      await bob.getByRole("button", { name: "Send message" }).click();
+      await alice.getByText(text, { exact: true }).waitFor({ timeout: 8000 });
+    };
+    const b0 = await beeps(alice);
+    await say("ding please");
+    if ((await beeps(alice)) <= b0) throw new Error("no sound for an incoming message");
+    if ((await beeps(bob)) > 0 && false) throw new Error("unreachable");
+    // alice turns Do Not Disturb on from the settings menu
+    await alice.getByRole("button", { name: "Settings and account" }).click();
+    await alice.getByTestId("dnd-toggle").click();
+    await alice.getByTestId("dock-status").getByText("Do Not Disturb").waitFor();
+    await bob.locator('[data-status="dnd"]').first().waitFor({ timeout: 8000 });
+    await bob.screenshot({ path: join(shots, "10-dnd.png") });
+    await new Promise((r) => setTimeout(r, 500)); // past the sound rate limit
+    const b1 = await beeps(alice);
+    await say("shh, dnd is on");
+    await new Promise((r) => setTimeout(r, 400));
+    if ((await beeps(alice)) !== b1) throw new Error("a sound played while on Do Not Disturb");
+    // and off again
+    await alice.getByRole("button", { name: "Settings and account" }).click();
+    await alice.getByTestId("dnd-toggle").click();
+    await bob.locator('[data-status="dnd"]').first().waitFor({ state: "detached", timeout: 8000 });
+    const b2 = await beeps(alice);
+    await say("dnd is off");
+    if ((await beeps(alice)) <= b2) throw new Error("sound did not come back after turning Do Not Disturb off");
+  });
+
+  // bob is still in the voice channel from the earlier step: hang up so both start fresh
+  if (await bob.getByTestId("dock-hangup").count()) await bob.getByTestId("dock-hangup").click();
+  await step("call: mic-muted shows for others, soundboard plays while muted, Go Live 1440p/60, full screen", async () => {
+    for (const p of [alice, bob]) {
+      await p.getByRole("button", { name: "General", exact: true }).click();
+      await p.getByRole("button", { name: "Join voice" }).click();
+      await p.getByRole("status", { name: "Voice connected" }).waitFor({ timeout: 8000 });
+    }
+    for (const p of [alice, bob]) await p.getByTestId("call-tile").nth(1).waitFor({ timeout: 8000 });
+    // alice mutes: bob sees the muted-microphone icon on her tile, then it goes away again
+    await alice.getByTestId("dock-mute").click();
+    await bob.locator('[data-testid="call-tile"] [data-testid="muted-icon"]').first().waitFor({ timeout: 8000 });
+    await bob.screenshot({ path: join(shots, "11-muted-icon.png") });
+
+    // soundboard: a clip that is too long is refused, a short one is added and plays for bob while alice is muted
+    await alice.getByTestId("dock-soundboard").click();
+    await alice.getByTestId("soundboard").waitFor();
+    await alice.getByTestId("sound-input").setInputFiles({ name: "too-long.wav", mimeType: "audio/wav", buffer: wav(21, 300) });
+    await alice.getByText(/at most 20 seconds/).waitFor({ timeout: 8000 });
+    await alice.getByTestId("sound-input").setInputFiles({ name: "not-audio.wav", mimeType: "audio/wav", buffer: Buffer.from("this is not audio at all") });
+    await alice.getByText(/could not be read/).first().waitFor({ timeout: 8000 });
+    await alice.getByTestId("sound-input").setInputFiles({ name: "beep.wav", mimeType: "audio/wav", buffer: wav(2, 440) });
+    const clip = alice.getByTestId("sound-clip").first();
+    await clip.waitFor({ timeout: 8000 });
+    await alice.screenshot({ path: join(shots, "12-soundboard.png") });
+    const energy = () =>
+      bob.evaluate(async () => {
+        let t = 0;
+        for (const pc of window.__pcs) {
+          const stats = await pc.getStats();
+          for (const r of stats.values()) if (r.type === "inbound-rtp" && r.kind === "audio") t += r.totalAudioEnergy ?? 0;
+        }
+        return t;
+      });
+    await new Promise((r) => setTimeout(r, 1200));
+    const e0 = await energy();
+    await new Promise((r) => setTimeout(r, 1500));
+    const e1 = await energy();
+    await clip.click();
+    await new Promise((r) => setTimeout(r, 2300));
+    const e2 = await energy();
+    const quiet = e1 - e0;
+    const loud = e2 - e1;
+    console.log(`      audio energy at bob: muted ${quiet.toFixed(4)}, during soundboard clip ${loud.toFixed(4)}`);
+    if (!(loud > 0.1 && loud > quiet * 5 + 0.05)) throw new Error(`bob did not hear the sound while alice was muted (muted ${quiet}, clip ${loud})`);
+    await alice.keyboard.press("Escape");
+
+    // Go Live: choose 1440p / 60 fps; the capture request and the encoder limits follow the choice
+    await alice.getByTestId("dock-share").click();
+    await alice.getByRole("radio", { name: /1440p/ }).click();
+    await alice.getByRole("radio", { name: /60 fps/ }).click();
+    await alice.screenshot({ path: join(shots, "13-go-live.png") });
+    await alice.getByTestId("golive-start").click();
+    await alice.getByTestId("screen-self").waitFor({ timeout: 8000 });
+    const asked = await alice.evaluate(() => window.__displayCalls.at(-1).video);
+    if (asked.frameRate?.ideal !== 60 || asked.height?.ideal !== 1440) throw new Error(`capture request was ${JSON.stringify(asked)}`);
+    const bitrate = await alice.evaluate(() => {
+      for (const pc of window.__pcs) for (const s of pc.getSenders()) if (s.track?.kind === "video") return s.getParameters().encodings?.[0]?.maxBitrate ?? 0;
+      return -1;
+    });
+    if (bitrate < 9_000_000) throw new Error(`encoder bitrate limit was ${bitrate}`);
+    // bob watches it in the app and can go full screen
+    await bob.getByTestId("screen-remote").waitFor({ timeout: 15000 });
+    await bob.getByTestId("stream-fullscreen").click();
+    await bob.waitForFunction(() => document.fullscreenElement?.getAttribute("data-testid") === "stream-box", null, { timeout: 5000 });
+    await bob.screenshot({ path: join(shots, "14-stream-fullscreen.png") });
+    // the control bar's own button also leaves full screen (move the mouse first: it fades while idle)
+    await bob.mouse.move(300, 300);
+    await bob.getByTestId("stream-fullscreen").click();
+    await bob.waitForFunction(() => !document.fullscreenElement, null, { timeout: 5000 });
+    await alice.getByTestId("dock-share").click();
+    await bob.getByTestId("screen-remote").waitFor({ state: "detached", timeout: 10000 });
+    // unmute clears the icon for bob; hang up
+    await alice.getByTestId("dock-mute").click();
+    await bob.locator('[data-testid="call-tile"] [data-testid="muted-icon"]').waitFor({ state: "detached", timeout: 8000 });
+    for (const p of [alice, bob]) await p.getByTestId("dock-hangup").click();
+  });
+
   await step("reloading restores the session and history", async () => {
     await alice.reload();
     await alice.getByRole("button", { name: "Add a server" }).waitFor({ timeout: 10000 });
+    await alice.getByTestId("greeting").getByText(/Hi, /).waitFor({ timeout: 5000 });
     await alice.getByRole("log").getByText("hi alice, bob here", { exact: true }).waitFor({ timeout: 8000 });
   });
 

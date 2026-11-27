@@ -2,6 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { Store } from "./core/store";
 import type { State } from "./core/state";
 import type { AudioSettings } from "./core/audio";
+import { PrefsStore, type Prefs } from "./core/prefs";
 
 function safeStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
   try {
@@ -14,6 +15,31 @@ function safeStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | nu
 }
 
 export const store = new Store({ storage: safeStorage() });
+export const prefsStore = new PrefsStore(safeStorage());
+
+export function usePrefs(): Prefs {
+  return useSyncExternalStore(prefsStore.subscribe, prefsStore.get);
+}
+
+/** Which person's profile is open (null = none). Any component can open one. */
+const profileUi = {
+  id: null as number | null,
+  fns: new Set<() => void>(),
+  open(id: number | null) {
+    this.id = id;
+    this.fns.forEach((f) => f());
+  },
+};
+export const openProfile = (id: number | null): void => profileUi.open(id);
+export function useProfileTarget(): number | null {
+  return useSyncExternalStore(
+    (f) => {
+      profileUi.fns.add(f);
+      return () => profileUi.fns.delete(f);
+    },
+    () => profileUi.id,
+  );
+}
 
 export function useAppState(): State {
   return useSyncExternalStore(store.subscribe, store.getState);
@@ -50,4 +76,53 @@ export function useAsyncAction(): { busy: boolean; error: string | null; run: (f
     }
   };
   return { busy, error, run };
+}
+
+/** The picture viewer: any component can open one (chat photos, profile photos). */
+export interface LightboxItem {
+  src: string;
+  name: string;
+  kind?: "image" | "video";
+}
+const lightboxUi = {
+  state: null as { items: LightboxItem[]; index: number } | null,
+  fns: new Set<() => void>(),
+  set(s: { items: LightboxItem[]; index: number } | null) {
+    this.state = s;
+    this.fns.forEach((f) => f());
+  },
+};
+export const openLightbox = (items: LightboxItem[], index = 0): void => lightboxUi.set(items.length ? { items, index } : null);
+export const closeLightbox = (): void => lightboxUi.set(null);
+export const setLightboxIndex = (index: number): void => {
+  const s = lightboxUi.state;
+  if (s) lightboxUi.set({ ...s, index });
+};
+export function useLightbox(): { items: LightboxItem[]; index: number } | null {
+  return useSyncExternalStore(
+    (f) => {
+      lightboxUi.fns.add(f);
+      return () => lightboxUi.fns.delete(f);
+    },
+    () => lightboxUi.state,
+  );
+}
+
+/** The soundboard clips kept on this PC. */
+import { defaultSoundStore, type Sound } from "./core/soundboard";
+export const soundStore = defaultSoundStore();
+
+export function useSounds(): { sounds: Sound[]; reload: () => Promise<void> } {
+  const [sounds, setSounds] = useState<Sound[]>([]);
+  const reload = async () => {
+    try {
+      setSounds(await soundStore.list());
+    } catch {
+      setSounds([]);
+    }
+  };
+  useEffect(() => {
+    void reload();
+  }, []);
+  return { sounds, reload };
 }

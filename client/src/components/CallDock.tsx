@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { trimQueue } from "../core/soundtrim";
 import {
   Button,
   Caption1,
@@ -138,6 +139,7 @@ export function CallDock({ onSettings, onFriends }: { onSettings: () => void; on
   const state = useAppState();
   const prefs = usePrefs();
   const [live, setLive] = useState(false);
+  const trimming = useSyncExternalStore(trimQueue.subscribe, () => trimQueue.get().length > 0);
   const [boardOpen, setBoardOpen] = useState(false);
   const me = state.session?.user;
   const mv = state.myVoice;
@@ -181,7 +183,8 @@ export function CallDock({ onSettings, onFriends }: { onSettings: () => void; on
                 onClick={() => (mv.sharing ? void store.toggleScreenShare() : setLive(true))}
               />
             </Tooltip>
-            <Popover open={boardOpen} onOpenChange={(_, d) => setBoardOpen(d.open)} positioning="above-start" trapFocus>
+            {/* while the trim editor is open the soundboard stays where it is (its focus trap would fight the editor's) */}
+            <Popover open={boardOpen} onOpenChange={(_, d) => !trimming && setBoardOpen(d.open)} positioning="above-start" trapFocus={!trimming}>
               <PopoverTrigger disableButtonEnhancement>
                 <Tooltip content="Soundboard" relationship="label">
                   <Button className={s.tool} icon={<SoundWaveCircle24Regular />} aria-label="Soundboard" data-testid="dock-soundboard" />

@@ -100,6 +100,28 @@ fn migrate(c: &Connection) -> Res<()> {
             c.execute(ddl, [])?;
         }
     }
+    // group owner (the person who made the group) and message replies
+    let table_has = |table: &str, col: &str| -> Res<bool> {
+        let mut st = c.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = st
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(names.iter().any(|n| n == col))
+    };
+    if !table_has("channels", "owner_id")? {
+        c.execute("ALTER TABLE channels ADD COLUMN owner_id INTEGER", [])?;
+    }
+    if !table_has("messages", "reply_to")? {
+        c.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER", [])?;
+    }
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pins(
+            channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+            message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            pinned_by INTEGER NOT NULL REFERENCES users(id),
+            pinned_at INTEGER NOT NULL,
+            PRIMARY KEY(channel_id, message_id));",
+    )?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS message_attachments(
             message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -394,6 +416,14 @@ pub fn channel_json(c: &Connection, cid: i64) -> Res<Value> {
         .optional()?
         .ok_or(AppError::NotFound)?;
     let mut v = json!({ "id": cid, "guild_id": gid, "kind": kind, "name": name });
+    if kind == "group" {
+        let owner: Option<i64> = c.query_row(
+            "SELECT owner_id FROM channels WHERE id = ?1",
+            params![cid],
+            |r| r.get(0),
+        )?;
+        v["owner_id"] = json!(owner);
+    }
     if gid.is_none() {
         let mut members = Vec::new();
         for uid in channel_member_ids(c, cid)? {
@@ -430,6 +460,86 @@ pub fn create_private_channel(c: &Connection, kind: &str, name: &str, members: &
         )?;
     }
     Ok(cid)
+}
+
+pub fn channel_owner(c: &Connection, cid: i64) -> Res<Option<i64>> {
+    Ok(c.query_row(
+        "SELECT owner_id FROM channels WHERE id = ?1",
+        params![cid],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn set_channel_owner(c: &Connection, cid: i64, owner: Option<i64>) -> Res<()> {
+    c.execute(
+        "UPDATE channels SET owner_id = ?2 WHERE id = ?1",
+        params![cid, owner],
+    )?;
+    Ok(())
+}
+
+pub fn add_channel_member(c: &Connection, cid: i64, uid: i64) -> Res<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO channel_members(channel_id, user_id) VALUES (?1, ?2)",
+        params![cid, uid],
+    )?;
+    Ok(())
+}
+
+pub fn remove_channel_member(c: &Connection, cid: i64, uid: i64) -> Res<()> {
+    c.execute(
+        "DELETE FROM channel_members WHERE channel_id = ?1 AND user_id = ?2",
+        params![cid, uid],
+    )?;
+    Ok(())
+}
+
+pub const MAX_PINS: i64 = 50;
+
+pub fn set_pin(c: &Connection, cid: i64, mid: i64, by: i64, pinned: bool) -> Res<()> {
+    let in_channel: Option<i64> = c
+        .query_row(
+            "SELECT 1 FROM messages WHERE id = ?1 AND channel_id = ?2",
+            params![mid, cid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if in_channel.is_none() {
+        return Err(AppError::NotFound);
+    }
+    if pinned {
+        let n: i64 = c.query_row(
+            "SELECT COUNT(*) FROM pins WHERE channel_id = ?1 AND message_id <> ?2",
+            params![cid, mid],
+            |r| r.get(0),
+        )?;
+        if n >= MAX_PINS {
+            return Err(AppError::BadRequest(format!(
+                "a chat can have at most {MAX_PINS} pinned messages"
+            )));
+        }
+        c.execute(
+            "INSERT OR REPLACE INTO pins(channel_id, message_id, pinned_by, pinned_at) VALUES (?1, ?2, ?3, ?4)",
+            params![cid, mid, by, now_ms()],
+        )?;
+    } else {
+        c.execute(
+            "DELETE FROM pins WHERE channel_id = ?1 AND message_id = ?2",
+            params![cid, mid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Pinned messages, newest pin first.
+pub fn list_pins(c: &Connection, cid: i64) -> Res<Vec<Value>> {
+    let mut st = c.prepare(
+        "SELECT message_id FROM pins WHERE channel_id = ?1 ORDER BY pinned_at DESC, message_id DESC",
+    )?;
+    let ids: Vec<i64> = st
+        .query_map(params![cid], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    ids.into_iter().map(|id| message_json(c, id)).collect()
 }
 
 pub fn list_private_channels(c: &Connection, uid: i64) -> Res<Vec<Value>> {
@@ -549,7 +659,22 @@ pub fn insert_message(
     author: i64,
     content: &str,
     attachments: &[i64],
+    reply_to: Option<i64>,
 ) -> Res<Value> {
+    if let Some(r) = reply_to {
+        let same: Option<i64> = c
+            .query_row(
+                "SELECT 1 FROM messages WHERE id = ?1 AND channel_id = ?2",
+                params![r, cid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if same.is_none() {
+            return Err(AppError::BadRequest(
+                "the message you reply to is not in this chat".into(),
+            ));
+        }
+    }
     let mut ids: Vec<i64> = Vec::new();
     for a in attachments {
         if !ids.contains(a) {
@@ -578,9 +703,9 @@ pub fn insert_message(
         }
     }
     c.execute(
-        "INSERT INTO messages(channel_id, author_id, content, attachment_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![cid, author, content, ids.first(), now_ms()],
+        "INSERT INTO messages(channel_id, author_id, content, attachment_id, created_at, reply_to)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![cid, author, content, ids.first(), now_ms(), reply_to],
     )?;
     let mid = c.last_insert_rowid();
     for (pos, aid) in ids.iter().enumerate() {
@@ -623,11 +748,33 @@ fn attachment_list(c: &Connection, mid: i64, legacy: Option<i64>) -> Res<Vec<Val
     Ok(list)
 }
 
+/// Small quote shown above a reply: who wrote it and the start of the text. A deleted/unknown
+/// original still yields `{id, missing: true}` so the client can say so.
+fn reply_preview(c: &Connection, rid: i64) -> Res<Value> {
+    let row: Option<(String, i64, i64, bool)> = c
+        .query_row(
+            "SELECT m.content, m.author_id, m.id, m.attachment_id IS NOT NULL FROM messages m WHERE m.id = ?1",
+            params![rid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((content, author, id, has_att)) = row else {
+        return Ok(json!({ "id": rid, "missing": true }));
+    };
+    let preview: String = content.chars().take(140).collect();
+    Ok(json!({
+        "id": id,
+        "author": user_json(c, author)?,
+        "content": preview,
+        "has_attachment": has_att,
+    }))
+}
+
 pub fn message_json(c: &Connection, id: i64) -> Res<Value> {
     let mut v = c
         .query_row(
             "SELECT m.id, m.channel_id, m.content, m.created_at, u.id, u.username,
-                    u.avatar_v, u.nickname, m.attachment_id
+                    u.avatar_v, u.nickname, m.attachment_id, m.reply_to
              FROM messages m
              JOIN users u ON u.id = m.author_id
              WHERE m.id = ?1",
@@ -642,6 +789,7 @@ pub fn message_json(c: &Connection, id: i64) -> Res<Value> {
                         "author": user_value(r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?),
                     }),
                     r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
                 ))
             },
         )
@@ -650,6 +798,18 @@ pub fn message_json(c: &Connection, id: i64) -> Res<Value> {
     let list = attachment_list(c, id, v.1)?;
     v.0["attachment"] = list.first().cloned().unwrap_or(Value::Null);
     v.0["attachments"] = Value::Array(list);
+    v.0["reply_to"] = match v.2 {
+        Some(rid) => reply_preview(c, rid)?,
+        None => Value::Null,
+    };
+    let pinned: Option<i64> = c
+        .query_row(
+            "SELECT 1 FROM pins WHERE message_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    v.0["pinned"] = json!(pinned.is_some());
     Ok(v.0)
 }
 

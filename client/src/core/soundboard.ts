@@ -149,3 +149,20 @@ export async function addSoundFromFile(store: SoundStore, file: File): Promise<S
   await store.add(sound, data);
   return sound;
 }
+
+/** Save a clip the user edited in the trim dialog (already within the length limit). */
+export async function saveSound(store: SoundStore, name: string, mime: string, data: ArrayBuffer, seconds: number): Promise<Sound> {
+  const existing = await store.list();
+  if (existing.length >= MAX_SOUNDS) throw new Error(`The soundboard is full (${MAX_SOUNDS} sounds). Remove one first.`);
+  const long = checkSoundLength(seconds);
+  if (long) throw new Error(long);
+  const sound: Sound = {
+    id: `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`,
+    name: soundName(name) || "Sound",
+    mime,
+    seconds: Math.round(seconds * 10) / 10,
+    bytes: data.byteLength,
+  };
+  await store.add(sound, data);
+  return sound;
+}

@@ -201,3 +201,39 @@ describe("updater bridge", () => {
     expect(await checkForUpdate("https://srv", async () => null)).toBeNull();
   });
 });
+
+
+describe("replies, pins and groups in the state", () => {
+  const msg = (id: number, extra: Partial<Message> = {}): Message => ({
+    id,
+    channel_id: 5,
+    content: `m${id}`,
+    created_at: id,
+    author: { id: 1, username: "a" } as Message["author"],
+    attachment: null,
+    ...extra,
+  });
+  const ev = (event: ServerEvent) => ({ type: "event", event, now: 0 }) as const;
+
+  it("marks messages pinned and keeps the pin list newest first", () => {
+    let s: State = { ...initialState, messages: { 5: [msg(1), msg(2)] }, loaded: { 5: true }, pins: { 5: [] } };
+    s = reduce(s, ev({ t: "pin_update", channel_id: 5, message: msg(1, { pinned: true }), pinned: true }));
+    s = reduce(s, ev({ t: "pin_update", channel_id: 5, message: msg(2, { pinned: true }), pinned: true }));
+    expect(s.messages[5].map((m) => m.pinned)).toEqual([true, true]);
+    expect(s.pins[5].map((m) => m.id)).toEqual([2, 1]);
+    s = reduce(s, ev({ t: "pin_update", channel_id: 5, message: msg(2, { pinned: false }), pinned: false }));
+    expect(s.pins[5].map((m) => m.id)).toEqual([1]);
+    expect(s.messages[5][1].pinned).toBe(false);
+  });
+
+  it("removes a group the user was kicked from and leaves its screen", () => {
+    const group = { id: 5, guild_id: null, kind: "group" as const, name: "crew", members: [], owner_id: 1 };
+    let s: State = { ...initialState, dms: [group], messages: { 5: [msg(1)] }, selection: { kind: "dm", channelId: 5 } };
+    s = reduce(s, ev({ t: "channel_update", channel: { ...group, name: "renamed" } }));
+    expect(s.dms[0].name).toBe("renamed");
+    s = reduce(s, ev({ t: "channel_remove", channel_id: 5 }));
+    expect(s.dms).toEqual([]);
+    expect(s.messages[5]).toBeUndefined();
+    expect(s.selection).toEqual({ kind: "dm", channelId: null });
+  });
+});

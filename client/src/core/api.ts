@@ -140,11 +140,22 @@ export class Api {
       "GET",
       `/api/channels/${channelId}/messages?limit=${limit}${before ? `&before=${before}` : ""}`,
     );
-  sendMessage = (channelId: number, content: string, attachmentIds: number[] = []) =>
+  sendMessage = (channelId: number, content: string, attachmentIds: number[] = [], replyTo?: number) =>
     this.req<Message>("POST", `/api/channels/${channelId}/messages`, {
       content,
       attachment_ids: attachmentIds,
+      ...(replyTo ? { reply_to: replyTo } : {}),
     });
+
+  pins = (channelId: number) => this.req<Message[]>("GET", `/api/channels/${channelId}/pins`);
+  pin = (channelId: number, messageId: number) =>
+    this.req<Message>("PUT", `/api/channels/${channelId}/pins/${messageId}`, {});
+  unpin = (channelId: number, messageId: number) =>
+    this.req<Message>("DELETE", `/api/channels/${channelId}/pins/${messageId}`);
+  addGroupMembers = (channelId: number, userIds: number[]) =>
+    this.req<Channel>("POST", `/api/channels/${channelId}/members`, { user_ids: userIds });
+  removeGroupMember = (channelId: number, userId: number) =>
+    this.req<Channel>("DELETE", `/api/channels/${channelId}/members/${userId}`);
 
   async upload(file: File): Promise<Attachment> {
     const form = new FormData();

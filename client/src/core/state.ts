@@ -35,6 +35,8 @@ export interface State {
   messages: Record<number, Message[]>;
   /** Channels whose history has been fetched at least once. */
   loaded: Record<number, boolean>;
+  /** Pinned messages per chat, newest pin first (only for chats whose pins were opened). */
+  pins: Record<number, Message[]>;
   /** True when older history may still exist for a channel. */
   hasMore: Record<number, boolean>;
   online: Record<number, boolean>;
@@ -75,6 +77,7 @@ export const initialState: State = {
   dms: [],
   messages: {},
   loaded: {},
+  pins: {},
   hasMore: {},
   online: {},
   presence: {},
@@ -103,6 +106,7 @@ export type Action =
   | { type: "dm_upsert"; channel: Channel }
   | { type: "history"; channelId: number; messages: Message[]; older: boolean; pageSize: number }
   | { type: "message_local"; message: Message }
+  | { type: "pins_loaded"; channelId: number; pins: Message[] }
   | { type: "select"; selection: Selection | null }
   | { type: "event"; event: ServerEvent; now: number }
   | { type: "my_voice"; voice: VoiceSession | null }
@@ -172,6 +176,8 @@ export function reduce(state: State, action: Action): State {
         },
       };
     }
+    case "pins_loaded":
+      return { ...state, pins: { ...state.pins, [action.channelId]: action.pins } };
     case "message_local":
       return {
         ...state,
@@ -272,6 +278,36 @@ function applyEvent(state: State, ev: ServerEvent, now: number): State {
     }
     case "dm_create":
       return { ...state, dms: upsertById(state.dms, ev.channel) };
+    case "channel_update":
+      return { ...state, dms: upsertById(state.dms, ev.channel) };
+    case "channel_remove": {
+      const { [ev.channel_id]: _m, ...messages } = state.messages;
+      const { [ev.channel_id]: _p, ...pins } = state.pins;
+      const sel = state.selection;
+      const wasOpen = currentChannelId(sel) === ev.channel_id;
+      return {
+        ...state,
+        dms: state.dms.filter((d) => d.id !== ev.channel_id),
+        messages,
+        pins,
+        selection: wasOpen ? { kind: "dm", channelId: null } : sel,
+      };
+    }
+    case "pin_update": {
+      const cid = ev.channel_id;
+      const flag = (m: Message): Message => (m.id === ev.message.id ? { ...m, pinned: ev.pinned } : m);
+      const known = state.pins[cid];
+      let pins = state.pins;
+      if (known) {
+        const rest = known.filter((m) => m.id !== ev.message.id);
+        pins = { ...state.pins, [cid]: ev.pinned ? [ev.message, ...rest] : rest };
+      }
+      return {
+        ...state,
+        pins,
+        messages: state.messages[cid] ? { ...state.messages, [cid]: state.messages[cid].map(flag) } : state.messages,
+      };
+    }
     case "guild_member_join":
       return {
         ...state,

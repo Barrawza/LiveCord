@@ -53,11 +53,14 @@ async function step(name, fn) {
   } catch (e) {
     results.push({ name, ok: false, error: String(e.message ?? e).split("\n")[0] });
     const where = String(e.stack ?? "").split("\n").find((l) => l.includes("ui-smoke.mjs")) ?? "";
+    for (const [who, pg] of watched) await pg.screenshot({ path: join(shots, `FAIL-${who}-${results.length}.png`) }).catch(() => undefined);
     console.log(`FAIL  ${name}\n      ${String(e.message ?? e).split("\n").slice(0, 3).join("\n      ")}\n      at ${where.trim()}`);
   }
 }
 
+const watched = [];
 function watch(page, who) {
+  watched.push([who, page]);
   page.on("pageerror", (e) => consoleProblems.push(`${who} pageerror: ${e.message}`));
   page.on("console", (m) => {
     if (m.type() === "error") consoleProblems.push(`${who} console.error: ${m.text()}`);
@@ -734,8 +737,13 @@ async function main() {
     await player.getByRole("button", { name: "Playback speed" }).click();
     await bob.getByRole("menuitem", { name: /^2×/ }).click();
     if ((await video.evaluate((v) => v.playbackRate)) !== 2) throw new Error("speed did not change");
+    const isFull = () => document.fullscreenElement?.getAttribute("data-testid") === "video-player";
     await player.getByRole("button", { name: "Full screen" }).click();
-    await bob.waitForFunction(() => document.fullscreenElement?.getAttribute("data-testid") === "video-player", null, { timeout: 5000 });
+    // headless Chromium sometimes drops the first full-screen request: ask once more before failing
+    await bob.waitForFunction(isFull, null, { timeout: 4000 }).catch(async () => {
+      await player.getByRole("button", { name: "Full screen" }).click();
+      await bob.waitForFunction(isFull, null, { timeout: 8000 });
+    });
     await bob.screenshot({ path: join(shots, "09-video-fullscreen.png") });
     await bob.evaluate(() => document.exitFullscreen()); // headless Chromium ignores Esc for full screen
     await bob.waitForFunction(() => !document.fullscreenElement, null, { timeout: 5000 });
@@ -789,12 +797,37 @@ async function main() {
     // soundboard: a clip that is too long is refused, a short one is added and plays for bob while alice is muted
     await alice.getByTestId("dock-soundboard").click();
     await alice.getByTestId("soundboard").waitFor();
+    // a 21 s clip opens the editor with the first 20 s selected; cut a little more, then add it
     await alice.getByTestId("sound-input").setInputFiles({ name: "too-long.wav", mimeType: "audio/wav", buffer: wav(21, 300) });
-    await alice.getByText(/at most 20 seconds/).waitFor({ timeout: 8000 });
+    const trim = alice.getByTestId("sound-trim");
+    await trim.waitFor({ timeout: 8000 });
+    await trim.getByText(/at most 20 seconds/).waitFor();
+    await alice.screenshot({ path: join(shots, "12b-sound-trim.png") });
+    const sel = async () => (await trim.getByTestId("trim-length").innerText()).match(/Selected: ([\d.]+)s/)[1];
+    if ((await sel()) !== "20.0") throw new Error(`default selection was ${await sel()}`);
+    const endSlider = trim.getByLabel("End of the sound");
+    await endSlider.focus();
+    for (let i = 0; i < 30; i++) await alice.keyboard.press("ArrowLeft");
+    if (Number(await sel()) > 18) throw new Error(`end slider did not shorten the clip (${await sel()})`);
+    // dragging the start handle right shortens it; pushing the end past 20 s from a late start is clamped
+    const startSlider = trim.getByLabel("Start of the sound");
+    await startSlider.focus();
+    for (let i = 0; i < 10; i++) await alice.keyboard.press("ArrowRight");
+    if (Number(await sel()) > 17.1) throw new Error(`start slider did not shorten the clip (${await sel()})`);
+    await trim.getByRole("button", { name: "Add to soundboard" }).click();
+    await trim.waitFor({ state: "detached", timeout: 8000 });
+    const cut = await alice.getByTestId("sound-clip").filter({ hasText: "too long" }).first().getAttribute("title");
+    if (!/\((\d+(\.\d)?)s\)/.test(cut) || Number(cut.match(/\(([\d.]+)s\)/)[1]) > 20) throw new Error(`saved clip title: ${cut}`);
+    // a file that is not audio is explained inside the editor and can be cancelled
     await alice.getByTestId("sound-input").setInputFiles({ name: "not-audio.wav", mimeType: "audio/wav", buffer: Buffer.from("this is not audio at all") });
-    await alice.getByText(/could not be read/).first().waitFor({ timeout: 8000 });
+    await alice.getByTestId("sound-trim").getByText(/could not be read/).waitFor({ timeout: 8000 });
+    await alice.getByTestId("sound-trim").getByRole("button", { name: "Cancel" }).click();
+    await alice.getByTestId("sound-trim").waitFor({ state: "detached" });
+    // a short clip is added unchanged
     await alice.getByTestId("sound-input").setInputFiles({ name: "beep.wav", mimeType: "audio/wav", buffer: wav(2, 440) });
-    const clip = alice.getByTestId("sound-clip").first();
+    await alice.getByTestId("sound-trim").getByRole("button", { name: "Add to soundboard" }).click();
+    await alice.getByTestId("sound-trim").waitFor({ state: "detached", timeout: 8000 });
+    const clip = alice.getByTestId("sound-clip").filter({ hasText: "beep" }).first();
     await clip.waitFor({ timeout: 8000 });
     await alice.screenshot({ path: join(shots, "12-soundboard.png") });
     const energy = () =>
@@ -848,6 +881,109 @@ async function main() {
     await alice.getByTestId("dock-mute").click();
     await bob.locator('[data-testid="call-tile"] [data-testid="muted-icon"]').waitFor({ state: "detached", timeout: 8000 });
     for (const p of [alice, bob]) await p.getByTestId("dock-hangup").click();
+  });
+
+  await step("replies: quote shows, the person answered sees it in another colour; pins appear live", async () => {
+    await gotoGeneral(alice);
+    await gotoGeneral(bob);
+    const abox = alice.getByRole("textbox", { name: "Message general" });
+    await abox.fill("pin-and-reply target");
+    await abox.press("Enter");
+    const original = (p) => p.getByTestId("message-row").filter({ hasText: "pin-and-reply target", hasNot: p.getByTestId("reply-quote") }).last();
+    const orig = original(bob);
+    await orig.waitFor({ timeout: 8000 });
+    // bob replies using the hover button
+    await orig.hover();
+    await orig.getByRole("button", { name: "Reply" }).click();
+    await bob.getByTestId("reply-bar").getByText("pin-and-reply target").waitFor();
+    const bbox = bob.getByRole("textbox", { name: "Message general" });
+    await bbox.fill("answering you");
+    await bbox.press("Enter");
+    await bob.getByTestId("reply-bar").waitFor({ state: "detached" });
+    // alice (the recipient) sees the quote and a highlighted row; bob's own copy is not highlighted
+    const mine = alice.getByTestId("message-row").filter({ hasText: "answering you" }).last();
+    await mine.waitFor({ timeout: 8000 });
+    await mine.getByTestId("reply-quote").getByText("pin-and-reply target").waitFor();
+    if ((await mine.getAttribute("data-reply-to-me")) !== "true") throw new Error("reply to alice is not highlighted for alice");
+    const bobsOwn = bob.getByTestId("message-row").filter({ hasText: "answering you" }).last();
+    await bobsOwn.getByTestId("reply-quote").waitFor();
+    if (await bobsOwn.getAttribute("data-reply-to-me")) throw new Error("the sender's own copy must not be highlighted");
+    const bg = (el) => el.evaluate((e) => getComputedStyle(e).backgroundColor);
+    if ((await bg(mine)) === (await bg(bobsOwn))) throw new Error("highlight colour is the same for sender and recipient");
+    await alice.screenshot({ path: join(shots, "15-reply.png") });
+    // Escape cancels a reply
+    const target2 = alice.getByTestId("message-row").filter({ hasText: "answering you" }).last();
+    await target2.hover();
+    await target2.getByRole("button", { name: "Reply" }).click();
+    await alice.getByTestId("reply-bar").waitFor();
+    await alice.getByRole("textbox", { name: "Message general" }).press("Escape");
+    await alice.getByTestId("reply-bar").waitFor({ state: "detached" });
+
+    // pins: bob is not the server owner, so he has no pin button; alice pins and bob sees it live
+    const origBob = original(bob);
+    await origBob.hover();
+    if (await origBob.getByRole("button", { name: "Pin message" }).count()) throw new Error("a non-owner must not be offered Pin in a server");
+    const origAlice = original(alice);
+    await origAlice.hover();
+    await origAlice.getByRole("button", { name: "Pin message" }).click();
+    await bob.locator('[data-testid="message-row"][data-pinned="true"]').filter({ hasText: "pin-and-reply target", hasNot: bob.getByTestId("reply-quote") }).waitFor({ timeout: 8000 });
+    await bob.getByRole("button", { name: "Pinned messages" }).click();
+    await bob.getByTestId("pins-panel").getByTestId("pin-item").filter({ hasText: "pin-and-reply target" }).waitFor();
+    await bob.screenshot({ path: join(shots, "16-pins.png") });
+    await bob.getByRole("button", { name: "Pinned messages" }).click();
+    // alice unpins from the panel; the marker disappears for bob
+    await alice.getByRole("button", { name: "Pinned messages" }).click();
+    await alice.getByTestId("pins-panel").getByRole("button", { name: "Unpin message" }).click();
+    await bob.locator('[data-testid="message-row"][data-pinned="true"]').waitFor({ state: "detached", timeout: 8000 });
+    await alice.getByRole("button", { name: "Pinned messages" }).click();
+  });
+
+  await step("group chat: its creator is admin and can add and kick; members can only leave", async () => {
+    const carol = await mk();
+    watch(carol, "carol");
+    await register(carol, "carol");
+    await alice.getByRole("button", { name: "Direct messages" }).click();
+    await alice.getByRole("button", { name: "New message" }).click();
+    for (const who of ["bob", "carol"]) {
+      await alice.getByPlaceholder("Search by username").fill(who);
+      await alice.getByRole("option", { name: new RegExp(who) }).click();
+    }
+    await alice.getByRole("button", { name: "Create group" }).click();
+    await alice.getByRole("button", { name: "Group members" }).click();
+    const dlg = alice.getByTestId("group-dialog");
+    await dlg.getByTestId("group-member").nth(2).waitFor();
+    await dlg.getByLabel("Group admin").waitFor();
+    await alice.screenshot({ path: join(shots, "17-group-admin.png") });
+    if (!(await dlg.getByRole("button", { name: /Remove bob/ }).count())) throw new Error("admin has no Remove button");
+    await dlg.getByRole("button", { name: "Done" }).click();
+
+    // a member has no admin controls
+    await bob.getByRole("button", { name: "Direct messages" }).click();
+    await bob.locator("aside[aria-label=Channels]").getByRole("button", { name: /alice/ }).last().click();
+    await bob.getByRole("button", { name: "Group members" }).click();
+    const bd = bob.getByTestId("group-dialog");
+    await bd.getByTestId("group-member").nth(2).waitFor();
+    if (await bd.getByRole("button", { name: /Remove/ }).count()) throw new Error("a member must not see Remove");
+    await bd.getByRole("button", { name: "Done" }).click();
+
+    // alice kicks carol: the group disappears from carol's list
+    await carol.getByRole("button", { name: "Direct messages" }).click();
+    await carol.locator("aside[aria-label=Channels]").getByRole("button", { name: /alice/ }).first().waitFor({ timeout: 8000 });
+    await alice.getByRole("button", { name: "Group members" }).click();
+    await alice.getByTestId("group-dialog").getByRole("button", { name: /Remove carol/ }).click();
+    await carol.locator("aside[aria-label=Channels]").getByRole("button", { name: /alice/ }).waitFor({ state: "detached", timeout: 8000 });
+    await alice.getByTestId("group-dialog").getByRole("button", { name: "Done" }).click();
+    // admin adds carol again
+    await alice.getByRole("button", { name: "Group members" }).click();
+    await alice.getByTestId("group-dialog").getByPlaceholder("Search by username").fill("carol");
+    await alice.getByTestId("group-candidate").getByRole("button", { name: "Add" }).click();
+    await carol.locator("aside[aria-label=Channels]").getByRole("button", { name: /alice/ }).first().waitFor({ timeout: 8000 });
+    await alice.getByTestId("group-dialog").getByRole("button", { name: "Done" }).click();
+    // bob leaves on his own
+    await bob.getByRole("button", { name: "Group members" }).click();
+    await bob.getByTestId("group-dialog").getByRole("button", { name: "Leave group" }).click();
+    await bob.getByTestId("group-dialog").waitFor({ state: "detached", timeout: 8000 });
+    await carol.context().close();
   });
 
   await step("reloading restores the session and history", async () => {

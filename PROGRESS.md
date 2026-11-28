@@ -1,5 +1,11 @@
 # LiveCord — progress
-Updated: 2026-11-27
+Updated: 2026-11-28
+
+## 0.5.0 (2026-11-28)
+Added: replies (hover Reply, quote above the message, the person answered sees the message highlighted + "replied to you"), pinned messages (pin panel, live for everyone; DMs/groups: anyone, servers: owner), group admin (creator can add/kick, anyone can leave, admin passes to the oldest member), sound editor (waveform, start/end sliders, listen, cut to <= 20 s; short clips are kept unchanged), GitHub release workflow + CI + RELEASING.md, hardened .gitignore (database, uploads, keys, installers never committed).
+Server: `reply_to` on messages, `pins` table + routes, `channels.owner_id`, `POST/DELETE /api/channels/{id}/members`, events `channel_update`, `channel_remove`, `pin_update`.
+Verified (Linux): server 26 integration tests + clippy/fmt; client tsc, 78 vitest, vite build, 39/39 two-user Chromium steps (incl. reply highlight, pins live, group add/kick/leave, sound trimming); Tauri shell check/clippy/8 tests.
+NOT verified: Windows build/install, GitHub Actions run (workflow YAML parsed but never executed), real update from GitHub.
 
 ## 0.4.0 (2026-11-27)
 Added: Discord-style call dock (bottom-left, under rail+sidebar), light-mode fix (panels are painted from the theme, not the OS Mica), whole-UI colour themes (+ custom hue), Go Live dialog (720p/1080p/1440p/source, 15/30/60 fps), message sound + Do Not Disturb (red dot for friends), soundboard (own clips <= 20 s, mixed into the call even while muted), mic-muted/deafened icons for everyone in the call, modern video player, photo grids (2 side by side, >4 grouped), in-app image viewer + large profile photo, stream full screen, 512 px avatars.

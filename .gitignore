@@ -22,3 +22,17 @@ server/data/uploads/
 
 # Logs
 *.log
+
+# --- extra safety (never upload the database, messages, uploads, keys or installers) ---
+server/data/
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+client/src-tauri/keys/
+*.key
+*.pem
+*.pfx
+*.sig
+*.exe

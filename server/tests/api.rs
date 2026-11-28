@@ -1932,3 +1932,254 @@ async fn mute_and_deafen_flags_are_shared_with_the_call() {
         .await;
     assert!(v["flags"].get(alice.id.to_string()).is_none());
 }
+
+#[tokio::test]
+async fn replies_quote_the_original_and_stay_inside_the_chat() {
+    let s = spawn().await;
+    let (alice, bob) = (s.register("alice").await, s.register("bob").await);
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    let text = g["channels"][0]["id"].as_i64().unwrap();
+    s.join(&alice, gid, &bob).await;
+    let g2 = s.guild(&alice, "Other").await;
+    let other = g2["channels"][0]["id"].as_i64().unwrap();
+
+    let path = format!("/api/channels/{text}/messages");
+    let (_, first) = post(
+        &s,
+        &alice.token,
+        &path,
+        json!({"content": "who is up for a game?"}),
+    )
+    .await;
+    let (st, reply) = post(
+        &s,
+        &bob.token,
+        &path,
+        json!({"content": "me!", "reply_to": first["id"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(reply["reply_to"]["id"], first["id"]);
+    assert_eq!(reply["reply_to"]["author"]["id"], alice.id);
+    assert_eq!(reply["reply_to"]["content"], "who is up for a game?");
+    assert!(first["reply_to"].is_null());
+
+    // history carries the quote too
+    let (_, hist) = get(&s, &alice.token, &format!("{path}?limit=10")).await;
+    assert_eq!(hist[1]["reply_to"]["author"]["id"], alice.id);
+
+    // an id from another chat, or one that does not exist, is refused
+    let other_path = format!("/api/channels/{other}/messages");
+    let (st, _) = post(
+        &s,
+        &alice.token,
+        &other_path,
+        json!({"content": "x", "reply_to": first["id"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = post(
+        &s,
+        &bob.token,
+        &path,
+        json!({"content": "x", "reply_to": 99999}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+async fn send_req(
+    s: &Srv,
+    method: reqwest::Method,
+    token: &str,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let r = s
+        .http
+        .request(method, format!("http://{}{}", s.base, path))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let st = r.status();
+    let v = r.json::<Value>().await.unwrap_or(Value::Null);
+    (st, v)
+}
+
+#[tokio::test]
+async fn group_creator_is_admin_and_can_add_and_kick() {
+    let s = spawn().await;
+    let (alice, bob, carol, dave) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+        s.register("dave").await,
+    );
+    let (st, group) = post(
+        &s,
+        &alice.token,
+        "/api/dms",
+        json!({"user_ids": [bob.id, carol.id], "name": "crew"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(group["owner_id"], alice.id);
+    let gid = group["id"].as_i64().unwrap();
+
+    let mut wb = s.ws(&bob).await;
+    wb.wait("ready", |_| true).await;
+    let mut wd = s.ws(&dave).await;
+    wd.wait("ready", |_| true).await;
+
+    // members cannot add or kick
+    let members = format!("/api/channels/{gid}/members");
+    let (st, _) = send_req(
+        &s,
+        reqwest::Method::POST,
+        &bob.token,
+        &members,
+        json!({"user_ids": [dave.id]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_req(
+        &s,
+        reqwest::Method::DELETE,
+        &bob.token,
+        &format!("{members}/{}", carol.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // the admin adds dave: he receives the group, bob the updated list
+    let (st, g) = send_req(
+        &s,
+        reqwest::Method::POST,
+        &alice.token,
+        &members,
+        json!({"user_ids": [dave.id]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{g}");
+    assert_eq!(g["members"].as_array().unwrap().len(), 4);
+    wd.wait("dm_create", |v| v["channel"]["id"] == gid).await;
+    wb.wait("channel_update", |v| {
+        v["channel"]["members"].as_array().unwrap().len() == 4
+    })
+    .await;
+
+    // the admin kicks carol: she loses access and is told
+    let mut wc = s.ws(&carol).await;
+    wc.wait("ready", |_| true).await;
+    let (st, g) = send_req(
+        &s,
+        reqwest::Method::DELETE,
+        &alice.token,
+        &format!("{members}/{}", carol.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{g}");
+    wc.wait("channel_remove", |v| v["channel_id"] == gid).await;
+    let (st, _) = get(&s, &carol.token, &format!("/api/channels/{gid}/messages")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // a member can leave; when the admin leaves, the oldest member takes over
+    let (st, g) = send_req(
+        &s,
+        reqwest::Method::DELETE,
+        &alice.token,
+        &format!("{members}/{}", alice.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{g}");
+    assert_eq!(g["owner_id"], bob.id);
+
+    // DMs are not groups
+    let (_, dm) = post(&s, &bob.token, "/api/dms", json!({"user_ids": [dave.id]})).await;
+    let (st, _) = send_req(
+        &s,
+        reqwest::Method::POST,
+        &bob.token,
+        &format!("/api/channels/{}/members", dm["id"]),
+        json!({"user_ids": [carol.id]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn messages_can_be_pinned_and_unpinned() {
+    let s = spawn().await;
+    let (alice, bob, carol) = (
+        s.register("alice").await,
+        s.register("bob").await,
+        s.register("carol").await,
+    );
+    // in a DM either person can pin
+    let (_, dm) = post(&s, &alice.token, "/api/dms", json!({"user_ids": [bob.id]})).await;
+    let dmid = dm["id"].as_i64().unwrap();
+    let path = format!("/api/channels/{dmid}/messages");
+    let (_, m1) = post(
+        &s,
+        &alice.token,
+        &path,
+        json!({"content": "address: 12 rue X"}),
+    )
+    .await;
+    let mut wa = s.ws(&alice).await;
+    wa.wait("ready", |_| true).await;
+    let pin = format!("/api/channels/{dmid}/pins/{}", m1["id"]);
+    let (st, p) = send_req(&s, reqwest::Method::PUT, &bob.token, &pin, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(p["pinned"], true);
+    wa.wait("pin_update", |v| {
+        v["pinned"] == true && v["message"]["id"] == m1["id"]
+    })
+    .await;
+    let (_, list) = get(&s, &alice.token, &format!("/api/channels/{dmid}/pins")).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (_, hist) = get(&s, &alice.token, &format!("{path}?limit=5")).await;
+    assert_eq!(hist[0]["pinned"], true);
+    // outsiders cannot see or change them
+    let (st, _) = get(&s, &carol.token, &format!("/api/channels/{dmid}/pins")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_req(&s, reqwest::Method::DELETE, &carol.token, &pin, json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_req(&s, reqwest::Method::DELETE, &alice.token, &pin, json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, list) = get(&s, &alice.token, &format!("/api/channels/{dmid}/pins")).await;
+    assert!(list.as_array().unwrap().is_empty());
+
+    // in a server only the owner may pin; a message from elsewhere cannot be pinned
+    let g = s.guild(&alice, "Team").await;
+    let gid = g["id"].as_i64().unwrap();
+    let text = g["channels"][0]["id"].as_i64().unwrap();
+    s.join(&alice, gid, &bob).await;
+    let (_, gm) = post(
+        &s,
+        &bob.token,
+        &format!("/api/channels/{text}/messages"),
+        json!({"content": "rules"}),
+    )
+    .await;
+    let gpin = format!("/api/channels/{text}/pins/{}", gm["id"]);
+    let (st, _) = send_req(&s, reqwest::Method::PUT, &bob.token, &gpin, json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_req(&s, reqwest::Method::PUT, &alice.token, &gpin, json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_req(
+        &s,
+        reqwest::Method::PUT,
+        &alice.token,
+        &format!("/api/channels/{text}/pins/{}", m1["id"]),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

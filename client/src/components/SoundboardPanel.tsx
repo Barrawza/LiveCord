@@ -1,7 +1,8 @@
 import { useRef, useState } from "react";
 import { Button, Caption1, Slider, Text, Tooltip, makeStyles, tokens } from "@fluentui/react-components";
 import { Add24Regular, Delete16Regular, Play16Filled, Stop24Regular } from "@fluentui/react-icons";
-import { MAX_SOUND_SECONDS, addSoundFromFile, previewSound } from "../core/soundboard";
+import { MAX_SOUNDS, MAX_SOUND_SECONDS, checkSoundFile, previewSound } from "../core/soundboard";
+import { trimQueue } from "../core/soundtrim";
 import { errorText } from "../core/store";
 import { prefsStore, soundStore, store, useAppState, usePrefs, useSounds } from "../hooks";
 
@@ -36,22 +37,26 @@ export function SoundboardPanel() {
   const prefs = usePrefs();
   const { sounds, reload } = useSounds();
   const input = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inCall = state.myVoice !== null;
 
+  /** Every picked file goes through the editor, where it can be cut down to the length limit. */
   const add = async (files: FileList | null) => {
     if (!files?.length) return;
-    setBusy(true);
     setError(null);
-    try {
-      for (const f of Array.from(files)) await addSoundFromFile(soundStore, f);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setBusy(false);
-      await reload();
+    const list = Array.from(files);
+    let room = MAX_SOUNDS - sounds.length;
+    const accepted: File[] = [];
+    for (const f of list) {
+      const problem = checkSoundFile(f, MAX_SOUNDS - room);
+      if (problem) {
+        setError(problem);
+        continue;
+      }
+      accepted.push(f);
+      room--;
     }
+    if (accepted.length) trimQueue.push(accepted);
   };
 
   const play = async (id: string) => {
@@ -75,7 +80,7 @@ export function SoundboardPanel() {
       <div className={s.row}>
         <Text weight="semibold" style={{ flex: 1 }}>Soundboard</Text>
         <input ref={input} type="file" accept="audio/*" multiple hidden data-testid="sound-input" onChange={(e) => { void add(e.target.files); e.target.value = ""; }} />
-        <Button size="small" appearance="primary" icon={<Add24Regular />} disabled={busy} onClick={() => input.current?.click()}>
+        <Button size="small" appearance="primary" icon={<Add24Regular />} onClick={() => input.current?.click()}>
           Add sound
         </Button>
         {inCall && (
@@ -85,7 +90,7 @@ export function SoundboardPanel() {
         )}
       </div>
       <Caption1 className={s.hint}>
-        {inCall ? "Click a sound: everyone in the call hears it together with your voice." : "Join a call to play sounds for others. Clicking here only previews them for you."} Max {MAX_SOUND_SECONDS} seconds each.
+        {inCall ? "Click a sound: everyone in the call hears it together with your voice." : "Join a call to play sounds for others. Clicking here only previews them for you."} Max {MAX_SOUND_SECONDS} seconds each: longer files can be trimmed when you add them.
       </Caption1>
       {sounds.length === 0 ? (
         <Caption1>No sounds yet. Add an MP3, WAV or OGG file.</Caption1>

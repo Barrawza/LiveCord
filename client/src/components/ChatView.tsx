@@ -24,8 +24,13 @@ import {
 } from "@fluentui/react-components";
 import {
   Add24Regular,
+  ArrowReply16Regular,
   Attach24Regular,
   Dismiss16Regular,
+  Pin16Filled,
+  Pin16Regular,
+  Pin24Regular,
+  PinOff16Regular,
   EmojiSmileSlight24Regular,
   Gif24Regular,
   Image24Regular,
@@ -69,7 +74,42 @@ const useStyles = makeStyles({
   },
   gif: { maxWidth: "min(320px, 100%)", maxHeight: "260px", borderRadius: tokens.borderRadiusLarge, marginTop: "4px", display: "block" },
   video: { maxWidth: "min(480px, 100%)", maxHeight: "340px", borderRadius: tokens.borderRadiusLarge, marginTop: "4px", display: "block", backgroundColor: "#000" },
-  toolbar: { display: "flex", justifyContent: "flex-end", padding: "2px 12px 0" },
+  toolbar: { display: "flex", justifyContent: "flex-end", gap: "2px", padding: "2px 12px 0" },
+  rowPos: { position: "relative" },
+  replyMe: {
+    backgroundColor: tokens.colorBrandBackground2,
+    boxShadow: `inset 3px 0 0 ${tokens.colorBrandStroke1}`,
+    ":hover": { backgroundColor: tokens.colorBrandBackground2Hover },
+  },
+  quote: {
+    display: "flex",
+    alignItems: "center",
+    gap: "6px",
+    maxWidth: "100%",
+    padding: "1px 8px",
+    marginBottom: "2px",
+    background: "none",
+    border: "none",
+    borderLeft: `3px solid ${tokens.colorNeutralStroke1}`,
+    borderRadius: "2px",
+    color: tokens.colorNeutralForeground3,
+    font: "inherit",
+    fontSize: tokens.fontSizeBase200,
+    textAlign: "left",
+    cursor: "pointer",
+    ":hover": { color: tokens.colorNeutralForeground1 },
+  },
+  quoteText: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 },
+  replyBar: {
+    display: "flex",
+    alignItems: "center",
+    gap: "8px",
+    padding: "4px 6px 4px 12px",
+    borderRadius: "14px 14px 4px 4px",
+    backgroundColor: tokens.colorNeutralBackground3,
+    borderLeft: `3px solid ${tokens.colorBrandStroke1}`,
+  },
+  pinTag: { color: tokens.colorBrandForeground1, display: "inline-flex", verticalAlign: "middle" },
   searchPanel: { flex: 1, overflowY: "auto", padding: "8px 16px", display: "flex", flexDirection: "column", gap: "8px" },
   hit: { padding: "6px 10px", borderRadius: tokens.borderRadiusMedium, backgroundColor: tokens.colorNeutralBackground3 },
   drop: {
@@ -129,6 +169,8 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<Message[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [pinsOpen, setPinsOpen] = useState(false);
+  const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [gifOpen, setGifOpen] = useState(false);
   const dark = typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -137,9 +179,44 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
     setDraft("");
     setFiles([]);
     setSearchOpen(false);
+    setPinsOpen(false);
+    setReplyTo(null);
     setQuery("");
     setHits(null);
   }, [channelId]);
+
+  // Pinning: anyone in a DM or group; in a server only its owner (the server enforces the same rule).
+  const guildOfChannel = state.guilds.find((g) => g.channels.some((c) => c.id === channelId));
+  const canPin = !guildOfChannel || guildOfChannel.owner_id === meId;
+  const pins = state.pins[channelId];
+
+  const togglePins = () => {
+    const open = !pinsOpen;
+    setPinsOpen(open);
+    if (open) {
+      setSearchOpen(false);
+      store.loadPins(channelId).catch((e: unknown) => store.setNotice(e instanceof Error ? e.message : "Could not load pinned messages"));
+    }
+  };
+
+  const togglePin = (m: Message) =>
+    store.setPinned(channelId, m.id, !m.pinned).catch((e: unknown) => store.setNotice(e instanceof Error ? e.message : "Could not change the pin"));
+
+  const startReply = (m: Message) => {
+    setReplyTo(m);
+    textRef.current?.focus();
+  };
+
+  /** Scroll to the quoted message and flash it (only possible when it is loaded). */
+  const jumpTo = (id: number) => {
+    const el = document.getElementById(`msg-${id}`);
+    if (!el) {
+      store.setNotice("That message is further back: use “Load older messages” to reach it.");
+      return;
+    }
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.animate([{ backgroundColor: "rgba(255,200,0,0.35)" }, { backgroundColor: "transparent" }], { duration: 1600 });
+  };
 
   const runSearch = async () => {
     const q = query.trim();
@@ -193,8 +270,10 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
     setDraft(""); // clear right away so the input empties as the message appears
     try {
       setProgress(attached.length ? 0 : null);
-      await store.sendMessage(channelId, text, attached, attached.length ? setProgress : undefined);
+      const replying = replyTo?.id;
+      await store.sendMessage(channelId, text, attached, attached.length ? setProgress : undefined, replying);
       setFiles([]);
+      setReplyTo((cur) => (cur?.id === replying ? null : cur));
     } catch (e) {
       setDraft((d) => d || text); // give the text back unless the user already started typing again
       store.setNotice(e instanceof Error ? e.message : "Message failed to send");
@@ -221,13 +300,18 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
   const sendGif = async (gif: Gif) => {
     setGifOpen(false);
     try {
-      await store.sendMessage(channelId, gif.url);
+      await store.sendMessage(channelId, gif.url, undefined, undefined, replyTo?.id);
+      setReplyTo(null);
     } catch (e) {
       store.setNotice(e instanceof Error ? e.message : "Could not send the GIF");
     }
   };
 
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Escape" && replyTo) {
+      setReplyTo(null);
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void send();
@@ -294,10 +378,46 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
         </div>
       )}
       <div className={s.toolbar}>
+        <Tooltip content="Pinned messages" relationship="label">
+          <Button appearance="subtle" size="small" icon={<Pin24Regular />} aria-label="Pinned messages" aria-pressed={pinsOpen} onClick={togglePins} />
+        </Tooltip>
         <Tooltip content="Search messages" relationship="label">
-          <Button appearance="subtle" size="small" icon={<Search24Regular />} aria-label="Search messages" aria-pressed={searchOpen} onClick={() => setSearchOpen((o) => !o)} />
+          <Button
+            appearance="subtle"
+            size="small"
+            icon={<Search24Regular />}
+            aria-label="Search messages"
+            aria-pressed={searchOpen}
+            onClick={() => {
+              setSearchOpen((o) => !o);
+              setPinsOpen(false);
+            }}
+          />
         </Tooltip>
       </div>
+      {pinsOpen && (
+        <div className={s.searchPanel} data-testid="pins-panel">
+          <Subtitle2>Pinned messages</Subtitle2>
+          {pins === undefined && <Spinner size="tiny" />}
+          {pins?.length === 0 && <Caption1>Nothing is pinned yet. Hover a message and press the pin button{canPin ? "" : " (only the server owner can pin here)"}.</Caption1>}
+          {pins?.map((m) => (
+            <div key={m.id} className={s.hit} data-testid="pin-item">
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Caption1 style={{ flex: 1 }}>
+                  {displayName(m.author)} · {formatTime(m.created_at, now)}
+                </Caption1>
+                {canPin && (
+                  <Button size="small" appearance="subtle" icon={<PinOff16Regular />} aria-label="Unpin message" onClick={() => void togglePin(m)}>
+                    Unpin
+                  </Button>
+                )}
+              </div>
+              {m.content && <Text block className={s.text}>{m.content}</Text>}
+              {(m.attachments?.length ?? (m.attachment ? 1 : 0)) > 0 && <Caption1>📎 {m.attachments?.length ?? 1} attachment(s)</Caption1>}
+            </div>
+          ))}
+        </div>
+      )}
       {searchOpen && (
         <div className={s.searchPanel} data-testid="search-panel">
           <Input
@@ -322,7 +442,7 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
           ))}
         </div>
       )}
-      <div className={s.list} ref={listRef} role="log" aria-live="polite" style={searchOpen ? { display: "none" } : undefined}>
+      <div className={s.list} ref={listRef} role="log" aria-live="polite" style={searchOpen || pinsOpen ? { display: "none" } : undefined}>
         {!loaded && (
           <div className={s.empty}>
             <Spinner label="Loading messages…" />
@@ -344,9 +464,29 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
           </div>
         )}
         {visible?.map((m, i) => {
-          const head = startsGroup(visible[i - 1], m);
+          const quoted = m.reply_to ?? null;
+          // a reply to something I wrote looks different for me (the person being answered)
+          const toMe = !!quoted && quoted.author?.id === meId && m.author.id !== meId;
+          const head = startsGroup(visible[i - 1], m) || !!quoted;
           return (
-            <div key={m.id} className={mergeClasses(s.row, head && s.rowStart, "msg-in")}>
+            <div
+              key={m.id}
+              id={`msg-${m.id}`}
+              data-testid="message-row"
+              data-reply-to-me={toMe ? "true" : undefined}
+              data-pinned={m.pinned ? "true" : undefined}
+              className={mergeClasses(s.row, s.rowPos, "msg-row", head && s.rowStart, toMe && s.replyMe, "msg-in")}
+            >
+              <div className="msg-actions" role="toolbar" aria-label="Reply and pin actions">
+                <Tooltip content="Reply" relationship="label">
+                  <Button size="small" appearance="subtle" icon={<ArrowReply16Regular />} aria-label="Reply" onClick={() => startReply(m)} />
+                </Tooltip>
+                {canPin && (
+                  <Tooltip content={m.pinned ? "Unpin" : "Pin"} relationship="label">
+                    <Button size="small" appearance="subtle" icon={m.pinned ? <PinOff16Regular /> : <Pin16Regular />} aria-label={m.pinned ? "Unpin message" : "Pin message"} onClick={() => void togglePin(m)} />
+                  </Tooltip>
+                )}
+              </div>
               <div className={s.gutter}>
                 {head ? <UserAvatar userId={m.author.id} name={displayName(m.author)} /> : <span className={s.hoverTime}>{formatTime(m.created_at, now).slice(-5)}</span>}
               </div>
@@ -355,7 +495,22 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
                   <div className={s.header}>
                     <button className={s.author} onClick={() => openProfile(m.author.id)} aria-label={`Open profile of ${displayName(m.author)}`}>{displayName(m.author)}</button>
                     <Caption1 style={{ color: tokens.colorNeutralForeground3 }}>{formatTime(m.created_at, now)}</Caption1>
+                    {m.pinned && <span className={s.pinTag} title="Pinned" aria-label="Pinned"><Pin16Filled /></span>}
+                    {toMe && <Caption1 style={{ color: tokens.colorBrandForeground1 }}>replied to you</Caption1>}
                   </div>
+                )}
+                {quoted && (
+                  <button className={s.quote} data-testid="reply-quote" onClick={() => jumpTo(quoted.id)} aria-label="Go to the original message">
+                    <ArrowReply16Regular />
+                    {quoted.missing ? (
+                      <span className={s.quoteText}>Original message was deleted</span>
+                    ) : (
+                      <>
+                        <strong>{quoted.author ? displayName(quoted.author) : "?"}</strong>
+                        <span className={s.quoteText}>{quoted.content || (quoted.has_attachment ? "Attachment" : "")}</span>
+                      </>
+                    )}
+                  </button>
                 )}
                 {isGifUrl(m.content) ? (
                   <a href={m.content.trim()} target="_blank" rel="noreferrer noopener">
@@ -374,6 +529,15 @@ export function ChatView({ channelId, title, subtitle }: { channelId: number; ti
         <Caption1>{typing}</Caption1>
       </div>
       <div className={s.composerWrap}>
+        {replyTo && (
+          <div className={s.replyBar} data-testid="reply-bar">
+            <ArrowReply16Regular />
+            <Caption1 style={{ minWidth: 0, flex: 1 }} truncate wrap={false}>
+              Replying to <strong>{displayName(replyTo.author)}</strong>: {replyTo.content || "Attachment"}
+            </Caption1>
+            <Button size="small" appearance="subtle" icon={<Dismiss16Regular />} aria-label="Cancel reply" onClick={() => setReplyTo(null)} />
+          </div>
+        )}
         {progress !== null && <ProgressBar value={progress} aria-label="Upload progress" data-testid="upload-progress" />}
         {files.length > 0 && (
           <div className={s.chips} data-testid="attachment-chips">

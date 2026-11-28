@@ -77,6 +77,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}/channels", post(create_channel))
         .route("/api/guilds/{id}/invite", post(create_invite))
         .route("/api/dms", get(list_dms).post(create_dm))
+        .route("/api/channels/{id}/members", post(add_group_members))
+        .route(
+            "/api/channels/{id}/members/{uid}",
+            axum::routing::delete(remove_group_member),
+        )
+        .route("/api/channels/{id}/pins", get(list_pins))
+        .route(
+            "/api/channels/{id}/pins/{mid}",
+            axum::routing::put(pin_message).delete(unpin_message),
+        )
         .route(
             "/api/channels/{id}/messages",
             get(list_messages).post(post_message),
@@ -476,6 +486,7 @@ async fn create_dm(
                 }
             };
             let cid = db::create_private_channel(c, "group", &name, &members)?;
+            db::set_channel_owner(c, cid, Some(uid))?;
             Ok((db::channel_json(c, cid)?, true, members))
         })
         .await?;
@@ -486,6 +497,199 @@ async fn create_dm(
         }
     }
     Ok(Json(channel))
+}
+
+// ---------- handlers: group admin (the person who made the group) ----------
+
+#[derive(Deserialize)]
+struct AddMembers {
+    user_ids: Vec<i64>,
+}
+
+/// Only for groups; returns the group's `owner_id` or an error telling why the caller may not manage it.
+fn require_group_owner(c: &rusqlite::Connection, cid: i64, uid: i64) -> Res<()> {
+    let (_, kind) = db::channel_info(c, cid)?.ok_or(AppError::NotFound)?;
+    if kind != "group" {
+        return Err(AppError::BadRequest(
+            "only group chats have members to manage".into(),
+        ));
+    }
+    if !db::can_access(c, cid, uid)? {
+        return Err(AppError::Forbidden);
+    }
+    if db::channel_owner(c, cid)? != Some(uid) {
+        return Err(AppError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Group admin adds people. Everyone who is in the group afterwards gets the updated group.
+async fn add_group_members(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path(cid): Path<i64>,
+    Json(body): Json<AddMembers>,
+) -> Res<Json<Value>> {
+    let uid = auth.id;
+    let (channel, members, added) = st
+        .with_db(move |c| {
+            require_group_owner(c, cid, uid)?;
+            let mut current = db::channel_member_ids(c, cid)?;
+            let mut added = Vec::new();
+            for u in body.user_ids {
+                if current.contains(&u) {
+                    continue;
+                }
+                if !db::user_exists(c, u)? {
+                    return Err(AppError::BadRequest("unknown user".into()));
+                }
+                if db::blocked_either(c, uid, u)? {
+                    return Err(AppError::BadRequest("you cannot add this user".into()));
+                }
+                if current.len() >= 20 {
+                    return Err(AppError::BadRequest(
+                        "groups are limited to 20 members".into(),
+                    ));
+                }
+                db::add_channel_member(c, cid, u)?;
+                current.push(u);
+                added.push(u);
+            }
+            Ok((db::channel_json(c, cid)?, current, added))
+        })
+        .await?;
+    // new members get the whole group, existing ones the updated member list
+    st.send_to(&added, &json!({ "t": "dm_create", "channel": channel }));
+    let existing: Vec<i64> = members
+        .iter()
+        .copied()
+        .filter(|m| !added.contains(m))
+        .collect();
+    st.send_to(
+        &existing,
+        &json!({ "t": "channel_update", "channel": channel }),
+    );
+    for m in &added {
+        st.introduce_presence(*m, &members);
+    }
+    Ok(Json(channel))
+}
+
+/// The group admin removes someone (kick), or any member removes themselves (leave).
+/// When the admin leaves, the oldest remaining member becomes admin.
+async fn remove_group_member(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path((cid, target)): Path<(i64, i64)>,
+) -> Res<Json<Value>> {
+    let uid = auth.id;
+    let (channel, remaining) = st
+        .with_db(move |c| {
+            let (_, kind) = db::channel_info(c, cid)?.ok_or(AppError::NotFound)?;
+            if kind != "group" {
+                return Err(AppError::BadRequest(
+                    "only group chats have members to manage".into(),
+                ));
+            }
+            if target == uid {
+                if !db::can_access(c, cid, uid)? {
+                    return Err(AppError::Forbidden);
+                }
+            } else {
+                require_group_owner(c, cid, uid)?;
+                if !db::channel_member_ids(c, cid)?.contains(&target) {
+                    return Err(AppError::NotFound);
+                }
+            }
+            db::remove_channel_member(c, cid, target)?;
+            let remaining = db::channel_member_ids(c, cid)?;
+            if db::channel_owner(c, cid)? == Some(target) {
+                db::set_channel_owner(c, cid, remaining.iter().copied().min())?;
+            }
+            Ok((db::channel_json(c, cid)?, remaining))
+        })
+        .await?;
+    // someone removed from a group must not stay in its call
+    let in_this_call = {
+        let h = st.hub.lock().unwrap_or_else(|e| e.into_inner());
+        h.user_voice.get(&target) == Some(&cid)
+    };
+    if in_this_call {
+        ws::leave_voice(&st, target).await;
+    }
+    st.send_to(
+        &[target],
+        &json!({ "t": "channel_remove", "channel_id": cid }),
+    );
+    st.send_to(
+        &remaining,
+        &json!({ "t": "channel_update", "channel": channel }),
+    );
+    Ok(Json(channel))
+}
+
+// ---------- handlers: pinned messages ----------
+
+/// Who may pin: anyone in a DM or group; in a server, the server owner.
+fn require_pin_rights(c: &rusqlite::Connection, cid: i64, uid: i64) -> Res<()> {
+    let (gid, _) = db::channel_info(c, cid)?.ok_or(AppError::NotFound)?;
+    if !db::can_access(c, cid, uid)? {
+        return Err(AppError::Forbidden);
+    }
+    if let Some(gid) = gid
+        && db::guild_owner(c, gid)? != Some(uid)
+    {
+        return Err(AppError::Forbidden);
+    }
+    Ok(())
+}
+
+async fn list_pins(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path(cid): Path<i64>,
+) -> Res<Json<Value>> {
+    let uid = auth.id;
+    let pins = st
+        .with_db(move |c| {
+            if !db::can_access(c, cid, uid)? {
+                return Err(AppError::Forbidden);
+            }
+            db::list_pins(c, cid)
+        })
+        .await?;
+    Ok(Json(Value::Array(pins)))
+}
+
+async fn set_pinned(st: AppState, uid: i64, cid: i64, mid: i64, pinned: bool) -> Res<Json<Value>> {
+    let (msg, members) = st
+        .with_db(move |c| {
+            require_pin_rights(c, cid, uid)?;
+            db::set_pin(c, cid, mid, uid, pinned)?;
+            Ok((db::message_json(c, mid)?, db::channel_member_ids(c, cid)?))
+        })
+        .await?;
+    st.send_to(
+        &members,
+        &json!({ "t": "pin_update", "channel_id": cid, "message": msg, "pinned": pinned }),
+    );
+    Ok(Json(msg))
+}
+
+async fn pin_message(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path((cid, mid)): Path<(i64, i64)>,
+) -> Res<Json<Value>> {
+    set_pinned(st, auth.id, cid, mid, true).await
+}
+
+async fn unpin_message(
+    State(st): State<AppState>,
+    auth: AuthUser,
+    Path((cid, mid)): Path<(i64, i64)>,
+) -> Res<Json<Value>> {
+    set_pinned(st, auth.id, cid, mid, false).await
 }
 
 // ---------- handlers: messages ----------
@@ -523,6 +727,8 @@ struct NewMessage {
     attachment_id: Option<i64>,
     #[serde(default)]
     attachment_ids: Vec<i64>,
+    /// id of the message this one replies to (must be in the same chat)
+    reply_to: Option<i64>,
 }
 
 async fn post_message(
@@ -543,6 +749,7 @@ async fn post_message(
         return Err(AppError::BadRequest("message is empty".into()));
     }
     let uid = auth.id;
+    let reply_to = body.reply_to;
     let (msg, members) = st
         .with_db(move |c| {
             let (_, kind) = db::channel_info(c, cid)?.ok_or(AppError::NotFound)?;
@@ -562,7 +769,7 @@ async fn post_message(
                     }
                 }
             }
-            let msg = db::insert_message(c, cid, uid, &content, &attachments)?;
+            let msg = db::insert_message(c, cid, uid, &content, &attachments, reply_to)?;
             Ok((msg, members))
         })
         .await?;

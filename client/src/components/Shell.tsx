@@ -16,6 +16,7 @@ import {
 import {
   Add24Regular,
   Call24Regular,
+  People24Regular,
   CallEnd24Regular,
   ChatAdd24Regular,
   Chat24Regular,
@@ -40,6 +41,8 @@ import { AddChannelDialog, AddServerDialog, InviteDialog, NewChatDialog } from "
 import { VoiceChannelView } from "./VoicePanel";
 import { CallDock } from "./CallDock";
 import { Lightbox } from "./Lightbox";
+import { SoundTrimHost } from "./SoundTrimHost";
+import { GroupDialog } from "./GroupDialog";
 import { MicOff16Filled } from "@fluentui/react-icons";
 
 const useStyles = makeStyles({
@@ -253,6 +256,7 @@ export function Shell() {
   const [addChannel, setAddChannel] = useState(false);
   const [invite, setInvite] = useState(false);
   const [newChat, setNewChat] = useState(false);
+  const [groupOpen, setGroupOpen] = useState(false);
   const [settings, setSettings] = useState(false);
   const [friendsOpen, setFriendsOpen] = useState(false);
   const prefs = usePrefs();
@@ -350,6 +354,11 @@ export function Shell() {
         )}
         <div className={s.topbar}>
           <Subtitle2 as="h1" truncate wrap={false} style={{ margin: 0, flex: 1 }}>{title || "LiveCord"}</Subtitle2>
+          {channel?.kind === "group" && (
+            <Tooltip content="Group members" relationship="label">
+              <Button appearance="subtle" icon={<People24Regular />} onClick={() => setGroupOpen(true)} aria-label="Group members" />
+            </Tooltip>
+          )}
           {channel && (channel.kind === "dm" || channel.kind === "group") && (
             state.myVoice?.channelId === channel.id ? (
               <Tooltip content="Leave call" relationship="label">
@@ -395,6 +404,8 @@ export function Shell() {
       <ProfileHost />
       <IncomingCall />
       <Lightbox />
+      <SoundTrimHost />
+      {channel?.kind === "group" && <GroupDialog open={groupOpen} channelId={channel.id} onClose={() => setGroupOpen(false)} />}
     </div>
   );
 }

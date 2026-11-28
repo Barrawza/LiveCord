@@ -369,6 +369,8 @@ export class Store {
     else if (ev.t === "voice_error") {
       this.voice?.dispose();
       this.stopCallTimer();
+    } else if (ev.t === "channel_remove") {
+      if (this.state.myVoice?.channelId === ev.channel_id) this.leaveVoice();
     } else if (ev.t === "pong") {
       this.dispatch({ type: "ping", ping: { ...this.state.ping, server: Math.max(0, this.now() - ev.ts) } });
     } else if (ev.t === "friend_update") void this.loadSocial().catch(() => undefined);
@@ -463,6 +465,33 @@ export class Store {
     return (await this.requireApi().createInvite(guildId)).code;
   }
 
+  async loadPins(channelId: number): Promise<void> {
+    const pins = await this.requireApi().pins(channelId);
+    this.dispatch({ type: "pins_loaded", channelId, pins });
+  }
+
+  /** Pin or unpin; the server pushes `pin_update` to everyone in the chat, so state follows from that. */
+  async setPinned(channelId: number, messageId: number, pinned: boolean): Promise<void> {
+    const api = this.requireApi();
+    const message = await (pinned ? api.pin(channelId, messageId) : api.unpin(channelId, messageId));
+    this.dispatch({ type: "event", event: { t: "pin_update", channel_id: channelId, message, pinned }, now: this.now() });
+  }
+
+  async addGroupMembers(channelId: number, userIds: number[]): Promise<void> {
+    const channel = await this.requireApi().addGroupMembers(channelId, userIds);
+    this.dispatch({ type: "event", event: { t: "channel_update", channel }, now: this.now() });
+  }
+
+  /** The admin removes someone, or a member leaves (their own id). */
+  async removeGroupMember(channelId: number, userId: number): Promise<void> {
+    const channel = await this.requireApi().removeGroupMember(channelId, userId);
+    if (userId === this.state.session?.user.id) {
+      this.dispatch({ type: "event", event: { t: "channel_remove", channel_id: channelId }, now: this.now() });
+    } else {
+      this.dispatch({ type: "event", event: { t: "channel_update", channel }, now: this.now() });
+    }
+  }
+
   async openDm(userIds: number[], name?: string): Promise<Channel> {
     const channel = await this.requireApi().createDm(userIds, name);
     this.dispatch({ type: "dm_upsert", channel });
@@ -470,7 +499,7 @@ export class Store {
     return channel;
   }
 
-  async sendMessage(channelId: number, content: string, files?: File | File[], onProgress?: (fraction: number) => void): Promise<Message> {
+  async sendMessage(channelId: number, content: string, files?: File | File[], onProgress?: (fraction: number) => void, replyTo?: number): Promise<Message> {
     const api = this.requireApi();
     const list = files ? (Array.isArray(files) ? files : [files]) : [];
     const ids: number[] = [];
@@ -480,7 +509,7 @@ export class Store {
       const att = await (part ? api.uploadWithProgress(list[i], part) : api.upload(list[i]));
       ids.push(att.id);
     }
-    const message = await api.sendMessage(channelId, content, ids);
+    const message = await api.sendMessage(channelId, content, ids, replyTo);
     // The server clears the typing indicator when a message arrives, so the next keystroke must re-announce it.
     this.lastTyping = null;
     this.dispatch({ type: "message_local", message });

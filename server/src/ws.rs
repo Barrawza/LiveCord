@@ -333,7 +333,7 @@ async fn handle_client_event(
     }
 }
 
-async fn leave_voice(st: &AppState, uid: i64) {
+pub async fn leave_voice(st: &AppState, uid: i64) {
     let left = {
         let mut h = st.hub.lock().unwrap_or_else(|e| e.into_inner());
         let ch = h.user_voice.remove(&uid);

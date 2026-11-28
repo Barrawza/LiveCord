@@ -123,6 +123,10 @@ export function useSounds(): { sounds: Sound[]; reload: () => Promise<void> } {
   };
   useEffect(() => {
     void reload();
+    // the trim dialog saves sounds from outside this component
+    const again = () => void reload();
+    window.addEventListener("livecord-sounds-changed", again);
+    return () => window.removeEventListener("livecord-sounds-changed", again);
   }, []);
   return { sounds, reload };
 }

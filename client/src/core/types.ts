@@ -70,6 +70,18 @@ export interface Message {
   attachment: Attachment | null;
   /** Every file of the message (older servers only send `attachment`). */
   attachments?: Attachment[];
+  /** The message this one answers (a short quote), or null. */
+  reply_to?: ReplyPreview | null;
+  pinned?: boolean;
+}
+
+export interface ReplyPreview {
+  id: number;
+  /** Missing when the original no longer exists. */
+  author?: User;
+  content?: string;
+  has_attachment?: boolean;
+  missing?: boolean;
 }
 
 export function attachmentsOf(m: Pick<Message, "attachment" | "attachments">): Attachment[] {
@@ -90,6 +102,8 @@ export interface Channel {
   name: string;
   /** Only present for dm/group channels. */
   members?: User[];
+  /** Groups only: the person who made the group (its admin). */
+  owner_id?: number | null;
 }
 
 export interface GuildSummary {
@@ -126,6 +140,9 @@ export type ServerEvent =
   | { t: "typing"; channel_id: number; user_id: number }
   | { t: "channel_create"; channel: Channel }
   | { t: "dm_create"; channel: Channel }
+  | { t: "channel_update"; channel: Channel }
+  | { t: "channel_remove"; channel_id: number }
+  | { t: "pin_update"; channel_id: number; message: Message; pinned: boolean }
   | { t: "guild_member_join"; guild_id: number; user: User }
   | { t: "voice_state"; channel_id: number; users: number[]; flags?: Record<string, VoiceFlags> }
   | { t: "voice_signal"; from: number; data: unknown }
